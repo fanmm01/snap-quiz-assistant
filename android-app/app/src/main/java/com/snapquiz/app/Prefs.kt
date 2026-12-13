@@ -1,6 +1,7 @@
 package com.snapquiz.app
 
 import android.content.Context
+import android.graphics.RectF
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.random.Random
@@ -66,6 +67,61 @@ class Prefs(context: Context) {
     var showQuickDock: Boolean
         get() = sp.getBoolean(KEY_SHOW_QUICK_DOCK, true)
         set(value) = sp.edit().putBoolean(KEY_SHOW_QUICK_DOCK, value).apply()
+
+    // v1.4.2: Configurable Quick-Action Floating Dock items (下 / 框 / 补 / 长 / 自)
+    var dockShowNext: Boolean
+        get() = sp.getBoolean(KEY_DOCK_SHOW_NEXT, true)
+        set(value) = sp.edit().putBoolean(KEY_DOCK_SHOW_NEXT, value).apply()
+
+    var dockShowCrop: Boolean
+        get() = sp.getBoolean(KEY_DOCK_SHOW_CROP, true)
+        set(value) = sp.edit().putBoolean(KEY_DOCK_SHOW_CROP, value).apply()
+
+    var dockShowSupp: Boolean
+        get() = sp.getBoolean(KEY_DOCK_SHOW_SUPP, true)
+        set(value) = sp.edit().putBoolean(KEY_DOCK_SHOW_SUPP, value).apply()
+
+    var dockShowScroll: Boolean
+        get() = sp.getBoolean(KEY_DOCK_SHOW_SCROLL, false)
+        set(value) = sp.edit().putBoolean(KEY_DOCK_SHOW_SCROLL, value).apply()
+
+    var dockShowAuto: Boolean
+        get() = sp.getBoolean(KEY_DOCK_SHOW_AUTO, false)
+        set(value) = sp.edit().putBoolean(KEY_DOCK_SHOW_AUTO, value).apply()
+
+    fun quickDockVisibleCount(): Int {
+        var c = 0
+        if (dockShowNext) c++
+        if (dockShowCrop) c++
+        if (dockShowSupp) c++
+        if (dockShowScroll) c++
+        if (dockShowAuto) c++
+        return c
+    }
+
+    // v1.4.2: Last used normalized region crop rectangle (0f..1f)
+    var lastCropRect: RectF?
+        get() {
+            val raw = sp.getString(KEY_LAST_CROP_RECT, null)?.trim().orEmpty()
+            if (raw.isEmpty()) return null
+            val parts = raw.split(',')
+            if (parts.size != 4) return null
+            val l = parts[0].toFloatOrNull() ?: return null
+            val t = parts[1].toFloatOrNull() ?: return null
+            val r = parts[2].toFloatOrNull() ?: return null
+            val b = parts[3].toFloatOrNull() ?: return null
+            if (l !in 0f..1f || t !in 0f..1f || r !in 0f..1f || b !in 0f..1f) return null
+            if (r - l < 0.04f || b - t < 0.04f) return null
+            return RectF(l, t, r, b)
+        }
+        set(value) {
+            if (value == null) {
+                sp.edit().remove(KEY_LAST_CROP_RECT).apply()
+            } else {
+                val enc = "${value.left},${value.top},${value.right},${value.bottom}"
+                sp.edit().putString(KEY_LAST_CROP_RECT, enc).apply()
+            }
+        }
 
     var quickDockX: Int
         get() = sp.getInt(KEY_QUICK_DOCK_X, -1)
@@ -270,6 +326,12 @@ class Prefs(context: Context) {
         private const val KEY_BRIDGE_MODE = "bridge_mode"
         private const val KEY_ALLOW_TOOLS = "allow_tools"
         private const val KEY_SHOW_QUICK_DOCK = "show_quick_dock"
+        private const val KEY_DOCK_SHOW_NEXT = "dock_show_next"
+        private const val KEY_DOCK_SHOW_CROP = "dock_show_crop"
+        private const val KEY_DOCK_SHOW_SUPP = "dock_show_supp"
+        private const val KEY_DOCK_SHOW_SCROLL = "dock_show_scroll"
+        private const val KEY_DOCK_SHOW_AUTO = "dock_show_auto"
+        private const val KEY_LAST_CROP_RECT = "last_crop_rect"
         private const val KEY_QUICK_DOCK_X = "quick_dock_x"
         private const val KEY_QUICK_DOCK_Y = "quick_dock_y"
         private const val KEY_SCROLL_MAX_PAGES = "scroll_max_pages"

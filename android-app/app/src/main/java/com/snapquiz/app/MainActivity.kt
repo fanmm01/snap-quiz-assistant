@@ -57,6 +57,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var spModel: Spinner
     private lateinit var cbAllowTools: CheckBox
     private lateinit var cbShowQuickDock: CheckBox
+    private lateinit var boxQuickDockItems: View
+    private lateinit var pillDockNext: TextView
+    private lateinit var pillDockCrop: TextView
+    private lateinit var pillDockSupp: TextView
+    private lateinit var pillDockScroll: TextView
+    private lateinit var pillDockAuto: TextView
     private lateinit var tvScrollMaxPages: TextView
     private lateinit var tvConnStatus: TextView
     private lateinit var tvOptMin: TextView
@@ -133,6 +139,12 @@ class MainActivity : AppCompatActivity() {
         spModel = findViewById(R.id.spModel)
         cbAllowTools = findViewById(R.id.cbAllowTools)
         cbShowQuickDock = findViewById(R.id.cbShowQuickDock)
+        boxQuickDockItems = findViewById(R.id.boxQuickDockItems)
+        pillDockNext = findViewById(R.id.pillDockNext)
+        pillDockCrop = findViewById(R.id.pillDockCrop)
+        pillDockSupp = findViewById(R.id.pillDockSupp)
+        pillDockScroll = findViewById(R.id.pillDockScroll)
+        pillDockAuto = findViewById(R.id.pillDockAuto)
         tvScrollMaxPages = findViewById(R.id.tvScrollMaxPages)
         tvConnStatus = findViewById(R.id.tvConnStatus)
         tvOptMin = findViewById(R.id.tvOptMin)
@@ -169,8 +181,10 @@ class MainActivity : AppCompatActivity() {
         cbShowQuickDock.isChecked = prefs.showQuickDock
         cbShowQuickDock.setOnCheckedChangeListener { _, isChecked ->
             prefs.showQuickDock = isChecked
-            FloatingQuizService.refreshQuickDockVisibility(isChecked)
+            refreshQuickDockPills()
+            FloatingQuizService.refreshQuickDockConfig()
         }
+        setupQuickDockItemToggles()
         tvScrollMaxPages.text = "${prefs.scrollMaxPages} 页"
         findViewById<View>(R.id.btnPagesMinus).setOnClickListener {
             val next = (prefs.scrollMaxPages - 1).coerceIn(2, 8)
@@ -259,6 +273,8 @@ class MainActivity : AppCompatActivity() {
         refreshPermissionState()
         refreshProviderUi()
         refreshAutoDelayLabels()
+        cbShowQuickDock.isChecked = prefs.showQuickDock
+        refreshQuickDockPills()
         btnOpenHistoryMain.text = "📚 历史记录 (${historyStore.count()})"
     }
 
@@ -287,6 +303,40 @@ class MainActivity : AppCompatActivity() {
             tvCustomProviderHint.text = "直连地址：${custom.baseUrl}（点上方「API 提供商管理」可切换或编辑）"
             bindModelSpinner(custom.models, custom.effectiveModelId())
         }
+    }
+
+    private fun setupQuickDockItemToggles() {
+        fun toggleItem(getter: () -> Boolean, setter: (Boolean) -> Unit) {
+            val current = getter()
+            if (current && prefs.quickDockVisibleCount() <= 1) {
+                Toast.makeText(this, "至少保留 1 枚快捷按钮，或关闭上方副浮条总开关", Toast.LENGTH_SHORT).show()
+                return
+            }
+            setter(!current)
+            refreshQuickDockPills()
+            FloatingQuizService.refreshQuickDockConfig()
+        }
+
+        pillDockNext.setOnClickListener { toggleItem({ prefs.dockShowNext }, { prefs.dockShowNext = it }) }
+        pillDockCrop.setOnClickListener { toggleItem({ prefs.dockShowCrop }, { prefs.dockShowCrop = it }) }
+        pillDockSupp.setOnClickListener { toggleItem({ prefs.dockShowSupp }, { prefs.dockShowSupp = it }) }
+        pillDockScroll.setOnClickListener { toggleItem({ prefs.dockShowScroll }, { prefs.dockShowScroll = it }) }
+        pillDockAuto.setOnClickListener { toggleItem({ prefs.dockShowAuto }, { prefs.dockShowAuto = it }) }
+        refreshQuickDockPills()
+    }
+
+    private fun refreshQuickDockPills() {
+        boxQuickDockItems.alpha = if (prefs.showQuickDock) 1.0f else 0.45f
+        fun stylePill(tv: TextView, enabled: Boolean, label: String) {
+            tv.text = if (enabled) "✓ $label" else label
+            tv.setBackgroundResource(if (enabled) R.drawable.bg_pill_model_active else R.drawable.bg_pill_model_item)
+            tv.setTextColor(if (enabled) 0xFFFFFFFF.toInt() else 0xFFCBD5E1.toInt())
+        }
+        stylePill(pillDockNext, prefs.dockShowNext, "下·下一题")
+        stylePill(pillDockCrop, prefs.dockShowCrop, "框·部分框选")
+        stylePill(pillDockSupp, prefs.dockShowSupp, "补·补图")
+        stylePill(pillDockScroll, prefs.dockShowScroll, "长·截长图")
+        stylePill(pillDockAuto, prefs.dockShowAuto, "自·全自动")
     }
 
     private fun setupAutoDelayControls() {

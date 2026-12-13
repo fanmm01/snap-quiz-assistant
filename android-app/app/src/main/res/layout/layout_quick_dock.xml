@@ -21,6 +21,18 @@
         android:textStyle="bold" />
 
     <TextView
+        android:id="@+id/btnDockCrop"
+        android:layout_width="40dp"
+        android:layout_height="40dp"
+        android:layout_marginTop="6dp"
+        android:background="@drawable/bg_dock_btn_crop"
+        android:gravity="center"
+        android:text="框"
+        android:textColor="#FFFFFF"
+        android:textSize="15sp"
+        android:textStyle="bold" />
+
+    <TextView
         android:id="@+id/btnDockSupplement"
         android:layout_width="40dp"
         android:layout_height="40dp"
@@ -31,6 +43,32 @@
         android:textColor="#FFFFFF"
         android:textSize="15sp"
         android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/btnDockScroll"
+        android:layout_width="40dp"
+        android:layout_height="40dp"
+        android:layout_marginTop="6dp"
+        android:background="@drawable/bg_dock_btn_scroll"
+        android:gravity="center"
+        android:text="长"
+        android:textColor="#FFFFFF"
+        android:textSize="15sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
+    <TextView
+        android:id="@+id/btnDockAuto"
+        android:layout_width="40dp"
+        android:layout_height="40dp"
+        android:layout_marginTop="6dp"
+        android:background="@drawable/bg_dock_btn_auto"
+        android:gravity="center"
+        android:text="自"
+        android:textColor="#FFFFFF"
+        android:textSize="15sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
 
     <View
         android:layout_width="18dp"

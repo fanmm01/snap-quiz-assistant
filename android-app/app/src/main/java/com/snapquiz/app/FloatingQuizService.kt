@@ -11,7 +11,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -23,6 +25,7 @@ import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -67,7 +70,7 @@ class FloatingQuizService : Service() {
     )
 
     private enum class BubbleMode { IDLE, BUSY, ANSWER_GREEN }
-    private enum class TextAttachMode { NONE, SINGLE, SCROLL }
+    private enum class TextAttachMode { NONE, SINGLE, CROP, SCROLL }
 
     private lateinit var prefs: Prefs
     private lateinit var windowManager: WindowManager
@@ -135,6 +138,7 @@ class FloatingQuizService : Service() {
     private lateinit var etFollowupInput: EditText
     private lateinit var btnAttachNone: TextView
     private lateinit var btnAttachSingle: TextView
+    private lateinit var btnAttachCrop: TextView
     private lateinit var btnAttachScroll: TextView
     private var textAttachMode: TextAttachMode = TextAttachMode.NONE
 
@@ -165,6 +169,16 @@ class FloatingQuizService : Service() {
     private var lastFailedFollowupText: String? = null
     private var lastFailedFollowupHadImage: Boolean = false
     private var lastFailedWasScroll: Boolean = false
+    private var lastFailedWasCrop: Boolean = false
+
+    // Region / Partial Crop overlay state
+    private var isRegionCropping = false
+    private var regionCropRunId = 0
+    private var regionCropOverlayView: OverlayRootLayout? = null
+    private var regionCropBitmap: Bitmap? = null
+    private var regionCropIsFollowup = false
+    private var regionCropFollowupText: String? = null
+    private var regionCropPreserveCollapsed = false
 
     // Scroll / Multi-page capture state
     private var isScrollCapturing = false
@@ -204,6 +218,7 @@ class FloatingQuizService : Service() {
             needsReauth = true
             stopAutoPilot(reason = null, restoreOverlays = true)
             abortScrollCapture(restoreOverlays = true)
+            abortRegionCrop(restoreOverlays = true)
             cancelAllNetwork()
             showError("录屏会话已结束，请重新授权截屏权限", reauth = true, canReturnResult = false)
         }
@@ -248,7 +263,7 @@ class FloatingQuizService : Service() {
         needsReauth = false
         ensureOverlayAttached()
         ensureQuickDockAttached()
-        updateQuickDockUi(prefs.showQuickDock)
+        applyQuickDockItems()
         refreshModelBadgeAndChips()
         showIdle()
 
@@ -358,6 +373,7 @@ class FloatingQuizService : Service() {
         etFollowupInput = view.findViewById(R.id.etFollowupInput)
         btnAttachNone = view.findViewById(R.id.btnAttachNone)
         btnAttachSingle = view.findViewById(R.id.btnAttachSingle)
+        btnAttachCrop = view.findViewById(R.id.btnAttachCrop)
         btnAttachScroll = view.findViewById(R.id.btnAttachScroll)
 
         tvErrorMsg = view.findViewById(R.id.tvErrorMsg)
@@ -393,10 +409,10 @@ class FloatingQuizService : Service() {
         btnToggleDock.setOnClickListener {
             val next = !prefs.showQuickDock
             prefs.showQuickDock = next
-            updateQuickDockUi(next)
+            applyQuickDockItems()
             Toast.makeText(
                 this,
-                if (next) "已开启快捷副浮条（点「下/补」直达，长按滚屏）" else "已隐藏快捷副浮条",
+                if (next) "已开启快捷副浮条（可在主页自定义显示按钮）" else "已隐藏快捷副浮条",
                 Toast.LENGTH_SHORT
             ).show()
         }
@@ -431,6 +447,10 @@ class FloatingQuizService : Service() {
             startScrollCaptureFlow(isFollowup = true, followupText = null, preserveCollapsed = false)
             true
         }
+        view.findViewById<View>(R.id.btnCropFollowup).setOnClickListener {
+            hideTextFollowupInput()
+            startRegionCropFlow(isFollowup = true, followupText = null, preserveCollapsed = false)
+        }
         view.findViewById<View>(R.id.btnScrollFollowup).setOnClickListener {
             hideTextFollowupInput()
             startScrollCaptureFlow(isFollowup = true, followupText = null, preserveCollapsed = false)
@@ -444,6 +464,7 @@ class FloatingQuizService : Service() {
         }
         btnAttachNone.setOnClickListener { selectTextAttachMode(TextAttachMode.NONE) }
         btnAttachSingle.setOnClickListener { selectTextAttachMode(TextAttachMode.SINGLE) }
+        btnAttachCrop.setOnClickListener { selectTextAttachMode(TextAttachMode.CROP) }
         btnAttachScroll.setOnClickListener { selectTextAttachMode(TextAttachMode.SCROLL) }
         selectTextAttachMode(TextAttachMode.NONE)
 
@@ -469,6 +490,9 @@ class FloatingQuizService : Service() {
         view.findViewById<View>(R.id.btnStartSolve).setOnClickListener {
             triggerNewQuestionCapture(preserveCollapsed = false)
         }
+        view.findViewById<View>(R.id.btnStartCropSolve).setOnClickListener {
+            startRegionCropFlow(isFollowup = false, followupText = null, preserveCollapsed = false)
+        }
         view.findViewById<View>(R.id.btnStartScrollSolve).setOnClickListener {
             startScrollCaptureFlow(isFollowup = false, followupText = null, preserveCollapsed = false)
         }
@@ -477,6 +501,9 @@ class FloatingQuizService : Service() {
         }
         view.findViewById<View>(R.id.btnResultAutoMode).setOnClickListener {
             startAutoPilot()
+        }
+        view.findViewById<View>(R.id.btnResultCropSolve).setOnClickListener {
+            startRegionCropFlow(isFollowup = false, followupText = null, preserveCollapsed = false)
         }
         val btnNext = view.findViewById<View>(R.id.btnNextQuestion)
         btnNext.setOnClickListener {
@@ -502,6 +529,12 @@ class FloatingQuizService : Service() {
                 }
                 startActivity(i)
                 stopSelf()
+            } else if (lastFailedWasCrop) {
+                startRegionCropFlow(
+                    isFollowup = activeRequestIsFollowup && !currentSessionId.isNullOrBlank(),
+                    followupText = lastFailedFollowupText,
+                    preserveCollapsed = false
+                )
             } else if (lastFailedWasScroll) {
                 startScrollCaptureFlow(
                     isFollowup = activeRequestIsFollowup && !currentSessionId.isNullOrBlank(),
@@ -563,7 +596,10 @@ class FloatingQuizService : Service() {
         quickDockView = dock
 
         val btnDockNext = dock.findViewById<View>(R.id.btnDockNext)
+        val btnDockCrop = dock.findViewById<View>(R.id.btnDockCrop)
         val btnDockSupp = dock.findViewById<View>(R.id.btnDockSupplement)
+        val btnDockScroll = dock.findViewById<View>(R.id.btnDockScroll)
+        val btnDockAuto = dock.findViewById<View>(R.id.btnDockAuto)
 
         attachDockInteractiveTouch(
             target = btnDockNext,
@@ -571,6 +607,23 @@ class FloatingQuizService : Service() {
             onLongPress = {
                 startScrollCaptureFlow(
                     isFollowup = false,
+                    followupText = null,
+                    preserveCollapsed = isCollapsed
+                )
+            }
+        )
+        attachDockInteractiveTouch(
+            target = btnDockCrop,
+            onClick = {
+                startRegionCropFlow(
+                    isFollowup = false,
+                    followupText = null,
+                    preserveCollapsed = isCollapsed
+                )
+            },
+            onLongPress = {
+                startRegionCropFlow(
+                    isFollowup = true,
                     followupText = null,
                     preserveCollapsed = isCollapsed
                 )
@@ -585,6 +638,36 @@ class FloatingQuizService : Service() {
                     followupText = null,
                     preserveCollapsed = isCollapsed
                 )
+            }
+        )
+        attachDockInteractiveTouch(
+            target = btnDockScroll,
+            onClick = {
+                startScrollCaptureFlow(
+                    isFollowup = false,
+                    followupText = null,
+                    preserveCollapsed = isCollapsed
+                )
+            },
+            onLongPress = {
+                startScrollCaptureFlow(
+                    isFollowup = true,
+                    followupText = null,
+                    preserveCollapsed = isCollapsed
+                )
+            }
+        )
+        attachDockInteractiveTouch(
+            target = btnDockAuto,
+            onClick = { startAutoPilot() },
+            onLongPress = {
+                try {
+                    val i = Intent(this, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    }
+                    startActivity(i)
+                } catch (_: Throwable) {
+                }
             }
         )
         attachDockInteractiveTouch(target = dock, onClick = null, onLongPress = null)
@@ -689,16 +772,50 @@ class FloatingQuizService : Service() {
         }
     }
 
-    private fun updateQuickDockUi(show: Boolean) {
+    private fun applyQuickDockItems() {
+        val showMaster = prefs.showQuickDock
+        val hasAny = prefs.quickDockVisibleCount() > 0
         if (::btnToggleDock.isInitialized) {
             btnToggleDock.setBackgroundResource(
-                if (show) R.drawable.bg_pill_model_active else R.drawable.bg_btn_secondary
+                if (showMaster && hasAny) R.drawable.bg_pill_model_active else R.drawable.bg_btn_secondary
             )
-            btnToggleDock.alpha = if (show) 1.0f else 0.55f
+            btnToggleDock.alpha = if (showMaster && hasAny) 1.0f else 0.55f
         }
         val dock = quickDockView ?: return
-        if (!isScrollCapturing && !isAutoPilotRunning) {
-            dock.visibility = if (show) View.VISIBLE else View.GONE
+        val items = listOf(
+            dock.findViewById<View>(R.id.btnDockNext) to prefs.dockShowNext,
+            dock.findViewById<View>(R.id.btnDockCrop) to prefs.dockShowCrop,
+            dock.findViewById<View>(R.id.btnDockSupplement) to prefs.dockShowSupp,
+            dock.findViewById<View>(R.id.btnDockScroll) to prefs.dockShowScroll,
+            dock.findViewById<View>(R.id.btnDockAuto) to prefs.dockShowAuto
+        )
+        val gapPx = (6 * resources.displayMetrics.density).toInt()
+        var firstVisible = true
+        for ((v, enabled) in items) {
+            v.visibility = if (enabled) View.VISIBLE else View.GONE
+            if (enabled) {
+                val lp = v.layoutParams as? ViewGroup.MarginLayoutParams
+                if (lp != null) {
+                    lp.topMargin = if (firstVisible) 0 else gapPx
+                    v.layoutParams = lp
+                }
+                firstVisible = false
+            }
+        }
+        if (!isScrollCapturing && !isAutoPilotRunning && !isRegionCropping) {
+            dock.visibility = if (showMaster && hasAny) View.VISIBLE else View.GONE
+        }
+        quickDockParams?.let { p ->
+            val dm = resources.displayMetrics
+            val estHeight = ((prefs.quickDockVisibleCount() * 46) + 20) * dm.density
+            val maxY = (dm.heightPixels - estHeight.toInt()).coerceAtLeast(0)
+            if (p.y > maxY) {
+                p.y = maxY
+                try {
+                    windowManager.updateViewLayout(dock, p)
+                } catch (_: Throwable) {
+                }
+            }
         }
     }
 
@@ -707,6 +824,7 @@ class FloatingQuizService : Service() {
         val pairs = listOf(
             btnAttachNone to TextAttachMode.NONE,
             btnAttachSingle to TextAttachMode.SINGLE,
+            btnAttachCrop to TextAttachMode.CROP,
             btnAttachScroll to TextAttachMode.SCROLL
         )
         for ((btn, m) in pairs) {
@@ -818,7 +936,7 @@ class FloatingQuizService : Service() {
         val text = etFollowupInput.text?.toString()?.trim().orEmpty()
         val mode = textAttachMode
         if (text.isEmpty() && mode == TextAttachMode.NONE) {
-            Toast.makeText(this, "请输入追问内容，或选择附带单屏/滚屏全图", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "请输入追问内容，或选择附带单屏/框选/滚屏截图", Toast.LENGTH_SHORT).show()
             return
         }
         etFollowupInput.setText("")
@@ -828,6 +946,11 @@ class FloatingQuizService : Service() {
         when (mode) {
             TextAttachMode.NONE -> startFollowupTextRequest(text)
             TextAttachMode.SINGLE -> triggerScreenshotFollowup(text.ifBlank { null }, preserveCollapsed = false)
+            TextAttachMode.CROP -> startRegionCropFlow(
+                isFollowup = true,
+                followupText = text.ifBlank { null },
+                preserveCollapsed = false
+            )
             TextAttachMode.SCROLL -> startScrollCaptureFlow(
                 isFollowup = true,
                 followupText = text.ifBlank { null },
@@ -1033,6 +1156,9 @@ class FloatingQuizService : Service() {
         if (isScrollCapturing) {
             abortScrollCapture(restoreOverlays = true)
         }
+        if (isRegionCropping) {
+            abortRegionCrop(restoreOverlays = true)
+        }
 
         hideTextFollowupInput()
         val prevSessionId = currentSessionId
@@ -1048,6 +1174,7 @@ class FloatingQuizService : Service() {
         lastFailedFollowupText = null
         lastFailedFollowupHadImage = false
         lastFailedWasScroll = false
+        lastFailedWasCrop = false
 
         captureSingleCleanFrame(preserveCollapsed = preserveCollapsed) { frame ->
             lastCapturedImgWidth = frame.jpegWidth
@@ -1076,6 +1203,9 @@ class FloatingQuizService : Service() {
         if (isScrollCapturing) {
             abortScrollCapture(restoreOverlays = true)
         }
+        if (isRegionCropping) {
+            abortRegionCrop(restoreOverlays = true)
+        }
         val sid = currentSessionId
         if (sid.isNullOrBlank()) {
             triggerNewQuestionCapture(preserveCollapsed = preserveCollapsed)
@@ -1088,6 +1218,7 @@ class FloatingQuizService : Service() {
         lastFailedFollowupText = followupText
         lastFailedFollowupHadImage = true
         lastFailedWasScroll = false
+        lastFailedWasCrop = false
 
         captureSingleCleanFrame(preserveCollapsed = preserveCollapsed) { frame ->
             lastCapturedImgWidth = frame.jpegWidth
@@ -1117,6 +1248,7 @@ class FloatingQuizService : Service() {
         lastFailedFollowupText = followupText
         lastFailedFollowupHadImage = false
         lastFailedWasScroll = false
+        lastFailedWasCrop = false
 
         executeSolveRequest(
             jpegPages = emptyList(),
@@ -1154,7 +1286,9 @@ class FloatingQuizService : Service() {
         mainHandler.postDelayed({
             captureManager.finishCaptureFrame { frame ->
                 root.visibility = View.VISIBLE
-                if (dock != null && prefs.showQuickDock && !isAutoPilotRunning) {
+                if (dock != null && prefs.showQuickDock && prefs.quickDockVisibleCount() > 0 &&
+                    !isAutoPilotRunning && !isRegionCropping
+                ) {
                     dock.visibility = View.VISIBLE
                 }
                 if (frame == null || frame.jpegBytes.isEmpty()) {
@@ -1196,6 +1330,9 @@ class FloatingQuizService : Service() {
 
         if (isScrollCapturing) {
             abortScrollCapture(restoreOverlays = true)
+        }
+        if (isRegionCropping) {
+            abortRegionCrop(restoreOverlays = true)
         }
         hideTextFollowupInput()
         solveJob?.cancel()
@@ -1632,10 +1769,277 @@ class FloatingQuizService : Service() {
         detachAutoPilotBar()
         if (restoreOverlays) {
             rootView?.visibility = View.VISIBLE
-            quickDockView?.visibility = if (prefs.showQuickDock) View.VISIBLE else View.GONE
+            quickDockView?.visibility = if (prefs.showQuickDock && prefs.quickDockVisibleCount() > 0 && !isRegionCropping) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
         }
         if (!reason.isNullOrBlank()) {
             Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // ==================== v1.4.2 Partial / Region Screenshot Controller ====================
+
+    private fun startRegionCropFlow(
+        isFollowup: Boolean,
+        followupText: String?,
+        preserveCollapsed: Boolean
+    ) {
+        if (!captureManager.isActive) {
+            needsReauth = true
+            showError("录屏会话未就绪，请重新授权截屏权限", reauth = true, canReturnResult = false)
+            return
+        }
+        if (isAutoPilotRunning) {
+            stopAutoPilot(reason = null, restoreOverlays = true)
+        }
+        if (isScrollCapturing) {
+            abortScrollCapture(restoreOverlays = true)
+        }
+        if (isRegionCropping) {
+            abortRegionCrop(restoreOverlays = true)
+        }
+        hideTextFollowupInput()
+        solveJob?.cancel()
+        cancelAllNetwork()
+        paneModelPicker.visibility = View.GONE
+
+        val effFollowup = isFollowup && !currentSessionId.isNullOrBlank()
+        isRegionCropping = true
+        regionCropRunId += 1
+        val runId = regionCropRunId
+        regionCropIsFollowup = effFollowup
+        regionCropFollowupText = followupText
+        regionCropPreserveCollapsed = preserveCollapsed
+
+        // Hide all overlays cleanly and capture a frozen full-resolution frame
+        captureManager.beginCleanCaptureWindow()
+        rootView?.visibility = View.INVISIBLE
+        quickDockView?.visibility = View.INVISIBLE
+
+        mainHandler.postDelayed({
+            if (!isRegionCropping || runId != regionCropRunId) return@postDelayed
+            captureManager.finishCaptureBitmap { bmp ->
+                if (!isRegionCropping || runId != regionCropRunId) {
+                    if (bmp != null && !bmp.isRecycled) bmp.recycle()
+                    return@finishCaptureBitmap
+                }
+                if (bmp == null || bmp.isRecycled) {
+                    abortRegionCrop(restoreOverlays = true)
+                    showError(
+                        "框选截屏失败（未获取到画面帧），请重试",
+                        reauth = false,
+                        canReturnResult = effFollowup && sessionTurns.isNotEmpty()
+                    )
+                    return@finishCaptureBitmap
+                }
+                attachRegionCropOverlay(runId, bmp, effFollowup)
+            }
+        }, 180L)
+    }
+
+    private fun attachRegionCropOverlay(runId: Int, bmp: Bitmap, isFollowup: Boolean) {
+        detachRegionCropOverlay(recycleBitmap = true)
+        regionCropBitmap = bmp
+
+        val overlay = LayoutInflater.from(this).inflate(R.layout.layout_region_crop, null) as OverlayRootLayout
+        regionCropOverlayView = overlay
+        overlay.onBackPressedWhileFocused = {
+            abortRegionCrop(restoreOverlays = true)
+            true
+        }
+
+        val cropView = overlay.findViewById<RegionCropView>(R.id.regionCropView)
+        val tvHint = overlay.findViewById<TextView>(R.id.tvCropHint)
+        val btnCancel = overlay.findViewById<View>(R.id.btnCropCancel)
+        val btnReset = overlay.findViewById<View>(R.id.btnCropReset)
+        val btnFull = overlay.findViewById<View>(R.id.btnCropFull)
+        val btnConfirm = overlay.findViewById<TextView>(R.id.btnCropConfirm)
+
+        tvHint.text = if (isFollowup) {
+            "✂ 拖动框选补充区域 · 拖边角可微调"
+        } else {
+            "✂ 拖动框选题目区域 · 拖边角可微调"
+        }
+        btnConfirm.text = if (isFollowup) "✓ 发送补充" else "✓ 识别"
+
+        fun syncConfirmEnabled(hasSel: Boolean) {
+            btnConfirm.alpha = if (hasSel) 1.0f else 0.45f
+        }
+        cropView.onSelectionChanged = { hasSel -> syncConfirmEnabled(hasSel) }
+        cropView.setPreviewBitmap(bmp)
+        val savedRect = prefs.lastCropRect
+        cropView.setNormalizedRect(savedRect)
+        syncConfirmEnabled(savedRect != null)
+
+        btnCancel.setOnClickListener {
+            abortRegionCrop(restoreOverlays = true)
+        }
+        btnReset.setOnClickListener {
+            cropView.clearSelection()
+        }
+        btnFull.setOnClickListener {
+            cropView.selectFullScreen()
+        }
+        btnConfirm.setOnClickListener {
+            val normRect = cropView.getNormalizedRect()
+            if (normRect == null) {
+                Toast.makeText(this, "请先在屏幕上拖动框选题目区域", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            btnConfirm.isEnabled = false
+            btnConfirm.text = "处理中…"
+            // Persist custom partial selections without letting full-screen fallback overwrite saved box
+            val area = normRect.width() * normRect.height()
+            if (area < 0.96f) {
+                prefs.lastCropRect = normRect
+            }
+            val srcBmp = regionCropBitmap
+            if (srcBmp == null || srcBmp.isRecycled) {
+                abortRegionCrop(restoreOverlays = true)
+                return@setOnClickListener
+            }
+            captureManager.cropAndEncodeBitmap(srcBmp, normRect, maxEdgePx = 1600, jpegQuality = 88) { encoded ->
+                if (!isRegionCropping || runId != regionCropRunId) return@cropAndEncodeBitmap
+                val fuFlag = regionCropIsFollowup
+                val fuText = regionCropFollowupText
+                val keepCollapsed = regionCropPreserveCollapsed
+                abortRegionCrop(restoreOverlays = true)
+
+                if (encoded == null || encoded.first.isEmpty()) {
+                    showError(
+                        "裁切编码失败，请重试",
+                        reauth = false,
+                        canReturnResult = fuFlag && sessionTurns.isNotEmpty()
+                    )
+                    return@cropAndEncodeBitmap
+                }
+                val (jpegBytes, jw, jh) = encoded
+                lastCapturedImgWidth = jw
+                lastCapturedImgHeight = jh
+                dispatchCroppedSolve(
+                    jpegBytes = jpegBytes,
+                    isFollowup = fuFlag,
+                    followupText = fuText,
+                    preserveCollapsed = keepCollapsed
+                )
+            }
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fitInsetsTypes = 0
+            }
+        }
+        try {
+            windowManager.addView(overlay, params)
+            overlay.isFocusableInTouchMode = true
+            overlay.requestFocus()
+        } catch (e: Throwable) {
+            abortRegionCrop(restoreOverlays = true)
+            Toast.makeText(this, "无法打开框选画布: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun dispatchCroppedSolve(
+        jpegBytes: ByteArray,
+        isFollowup: Boolean,
+        followupText: String?,
+        preserveCollapsed: Boolean
+    ) {
+        val kb = (jpegBytes.size / 1024).coerceAtLeast(1)
+        if (!isFollowup) {
+            val prevSessionId = currentSessionId
+            currentSessionId = null
+            currentHistoryRecordId = -1L
+            currentQuestionText = ""
+            lastValidBubbleAnswer = null
+            sessionTurns.clear()
+
+            activeRequestIsFollowup = false
+            activeFollowupKindLabel = ""
+            activeFollowupUserText = ""
+            lastFailedFollowupText = null
+            lastFailedFollowupHadImage = true
+            lastFailedWasScroll = false
+            lastFailedWasCrop = true
+
+            executeSolveRequest(
+                jpegPages = listOf(jpegBytes),
+                sessionId = null,
+                followupText = null,
+                closeSessionId = prevSessionId,
+                initialStatus = "正在上传框选截图 ($kb KB)…",
+                preserveCollapsed = preserveCollapsed,
+                autoClick = false
+            )
+        } else {
+            val sid = currentSessionId
+            if (sid.isNullOrBlank()) {
+                dispatchCroppedSolve(jpegBytes, isFollowup = false, followupText = null, preserveCollapsed = preserveCollapsed)
+                return
+            }
+            activeRequestIsFollowup = true
+            activeFollowupUserText = followupText.orEmpty()
+            activeFollowupKindLabel = if (followupText.isNullOrBlank()) "框选截屏补充" else "文字+框选追问"
+            lastFailedFollowupText = followupText
+            lastFailedFollowupHadImage = true
+            lastFailedWasScroll = false
+            lastFailedWasCrop = true
+
+            executeSolveRequest(
+                jpegPages = listOf(jpegBytes),
+                sessionId = sid,
+                followupText = followupText,
+                closeSessionId = null,
+                initialStatus = "正在上传框选补充截图 ($kb KB)…",
+                preserveCollapsed = preserveCollapsed,
+                autoClick = false
+            )
+        }
+    }
+
+    private fun detachRegionCropOverlay(recycleBitmap: Boolean) {
+        regionCropOverlayView?.let { v ->
+            v.findViewById<RegionCropView>(R.id.regionCropView)?.setPreviewBitmap(null)
+            try {
+                windowManager.removeView(v)
+            } catch (_: Throwable) {
+            }
+        }
+        regionCropOverlayView = null
+        if (recycleBitmap) {
+            regionCropBitmap?.let { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            regionCropBitmap = null
+        }
+    }
+
+    private fun abortRegionCrop(restoreOverlays: Boolean) {
+        isRegionCropping = false
+        regionCropRunId += 1
+        detachRegionCropOverlay(recycleBitmap = true)
+        if (restoreOverlays) {
+            rootView?.visibility = View.VISIBLE
+            quickDockView?.visibility = if (prefs.showQuickDock && prefs.quickDockVisibleCount() > 0 &&
+                !isAutoPilotRunning && !isScrollCapturing
+            ) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
         }
     }
 
@@ -1656,6 +2060,9 @@ class FloatingQuizService : Service() {
         }
         if (isScrollCapturing) {
             abortScrollCapture(restoreOverlays = true)
+        }
+        if (isRegionCropping) {
+            abortRegionCrop(restoreOverlays = true)
         }
         hideTextFollowupInput()
         solveJob?.cancel()
@@ -1905,6 +2312,7 @@ class FloatingQuizService : Service() {
             lastFailedFollowupText = null
             lastFailedFollowupHadImage = true
             lastFailedWasScroll = true
+            lastFailedWasCrop = false
 
             executeSolveRequest(
                 jpegPages = pages,
@@ -1935,6 +2343,7 @@ class FloatingQuizService : Service() {
             lastFailedFollowupText = fuText
             lastFailedFollowupHadImage = true
             lastFailedWasScroll = true
+            lastFailedWasCrop = false
 
             executeSolveRequest(
                 jpegPages = pages,
@@ -1962,7 +2371,13 @@ class FloatingQuizService : Service() {
         detachScrollCaptureBar()
         if (restoreOverlays) {
             rootView?.visibility = View.VISIBLE
-            quickDockView?.visibility = if (prefs.showQuickDock && !isAutoPilotRunning) View.VISIBLE else View.GONE
+            quickDockView?.visibility = if (prefs.showQuickDock && prefs.quickDockVisibleCount() > 0 &&
+                !isAutoPilotRunning && !isRegionCropping
+            ) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
         }
     }
 
@@ -2323,15 +2738,19 @@ class FloatingQuizService : Service() {
 
     private fun setTemporarilyHiddenInternal(hidden: Boolean) {
         mainHandler.post {
-            if (isScrollCapturing || isAutoPilotRunning) return@post
+            if (isScrollCapturing || isAutoPilotRunning || isRegionCropping) return@post
             rootView?.visibility = if (hidden) View.GONE else View.VISIBLE
-            quickDockView?.visibility = if (hidden || !prefs.showQuickDock) View.GONE else View.VISIBLE
+            quickDockView?.visibility = if (hidden || !prefs.showQuickDock || prefs.quickDockVisibleCount() <= 0) {
+                View.GONE
+            } else {
+                View.VISIBLE
+            }
         }
     }
 
-    private fun refreshQuickDockInternal(show: Boolean) {
+    private fun refreshQuickDockConfigInternal() {
         mainHandler.post {
-            updateQuickDockUi(show)
+            applyQuickDockItems()
         }
     }
 
@@ -2353,6 +2772,7 @@ class FloatingQuizService : Service() {
         }
         stopAutoPilot(reason = null, restoreOverlays = false)
         abortScrollCapture(restoreOverlays = false)
+        abortRegionCrop(restoreOverlays = false)
         hideTextFollowupInput()
         solveJob?.cancel()
         cancelAllNetwork()
@@ -2400,7 +2820,11 @@ class FloatingQuizService : Service() {
         }
 
         fun refreshQuickDockVisibility(show: Boolean) {
-            activeInstance?.refreshQuickDockInternal(show)
+            activeInstance?.refreshQuickDockConfigInternal()
+        }
+
+        fun refreshQuickDockConfig() {
+            activeInstance?.refreshQuickDockConfigInternal()
         }
 
         private val PREFIX_STRIP_RE = Regex("^(?:答案|正确答案|最终答案|选|选择|选项)\\s*[:：为是]?\\s*")

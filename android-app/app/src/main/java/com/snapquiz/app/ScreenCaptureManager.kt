@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.Image
@@ -160,6 +161,69 @@ class ScreenCaptureManager(
                 picked.recycle()
             }
             mainHandler.post { onResult(frame) }
+        }
+    }
+
+    /**
+     * Collects the cleanest post-hide frame as an unscaled full-resolution Bitmap
+     * for interactive region cropping. Caller owns recycling the returned Bitmap.
+     */
+    fun finishCaptureBitmap(onResult: (Bitmap?) -> Unit) {
+        encodeHandler.post {
+            val picked = takeCapturedOrWait(extraWaitMs = 350L)
+            mainHandler.post { onResult(picked) }
+        }
+    }
+
+    /**
+     * Crops [src] using normalized coordinates [0f..1f] on the background encode thread
+     * and encodes a crisp scaled JPEG (<= maxEdgePx, default quality 88).
+     */
+    fun cropAndEncodeBitmap(
+        src: Bitmap,
+        normRect: RectF,
+        maxEdgePx: Int = 1600,
+        jpegQuality: Int = 88,
+        onResult: (Triple<ByteArray, Int, Int>?) -> Unit
+    ) {
+        encodeHandler.post {
+            val out = try {
+                if (src.isRecycled || src.width <= 0 || src.height <= 0) {
+                    null
+                } else {
+                    val bw = src.width
+                    val bh = src.height
+                    val leftN = normRect.left.coerceIn(0f, 1f)
+                    val topN = normRect.top.coerceIn(0f, 1f)
+                    val rightN = normRect.right.coerceIn(leftN, 1f)
+                    val bottomN = normRect.bottom.coerceIn(topN, 1f)
+
+                    val minCropW = 32.coerceAtMost(bw)
+                    val minCropH = 32.coerceAtMost(bh)
+                    val x0 = (leftN * bw).roundToInt().coerceIn(0, (bw - minCropW).coerceAtLeast(0))
+                    val y0 = (topN * bh).roundToInt().coerceIn(0, (bh - minCropH).coerceAtLeast(0))
+                    val x1 = (rightN * bw).roundToInt().coerceIn(x0 + minCropW, bw)
+                    val y1 = (bottomN * bh).roundToInt().coerceIn(y0 + minCropH, bh)
+                    val cw = (x1 - x0).coerceIn(1, bw - x0)
+                    val ch = (y1 - y0).coerceIn(1, bh - y0)
+
+                    val cropped = if (x0 == 0 && y0 == 0 && cw == bw && ch == bh) {
+                        src
+                    } else {
+                        Bitmap.createBitmap(src, x0, y0, cw, ch)
+                    }
+                    try {
+                        encodeScaledJpegWithDims(cropped, maxEdgePx, jpegQuality)
+                    } finally {
+                        if (cropped !== src) {
+                            cropped.recycle()
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                null
+            }
+            mainHandler.post { onResult(out) }
         }
     }
 
