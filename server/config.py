@@ -153,10 +153,11 @@ def load_config() -> ServerConfig:
         tool_policy = "sandboxed"
 
     max_image_bytes = max(512 * 1024, int(os.getenv("SNAPQUIZ_MAX_IMAGE_BYTES", str(8 * 1024 * 1024))))
-    max_images_per_turn = max(1, min(12, int(os.getenv("SNAPQUIZ_MAX_IMAGES_PER_TURN", "8"))))
+    # 0 = unlimited pages per turn (supports ultra-long multi-page questions); positive env value still enforces a custom cap
+    max_images_per_turn = max(0, int(os.getenv("SNAPQUIZ_MAX_IMAGES_PER_TURN", "0")))
     max_total_image_bytes = max(
         max_image_bytes,
-        int(os.getenv("SNAPQUIZ_MAX_TOTAL_IMAGE_BYTES", str(max_image_bytes * 3))),
+        int(os.getenv("SNAPQUIZ_MAX_TOTAL_IMAGE_BYTES", str(max_image_bytes * 16))),
     )
 
     return ServerConfig(

@@ -744,9 +744,19 @@ class DualEngineV13Test(IsolatedAsyncioTestCase):
         self.assertEqual(len(codex_imgs), 3)
         self.assertIn("连续滚动截取", self.last["input"][0]["text"])
 
-        # 4. Exceeding max_images_per_turn (default 8) returns HTTP 400
-        too_many = await self.solve(images=[IMAGE] * 9, model=AGY_MODEL)
-        self.assertEqual(too_many.status, 400)
+        # 4. Ultra-long multi-page question (> 8 pages, e.g. 15 pages) succeeds by default (max_images_per_turn=0)
+        r_long = await (await self.solve(images=[IMAGE] * 15, model=AGY_MODEL)).json()
+        self.assertEqual(r_long["status"], "ok")
+        self.assertIn("imgs=15", r_long["question"])
+
+        # 5. Optional explicit server-side positive cap still returns HTTP 400 when configured
+        orig_cfg = self.client.app["cfg"]
+        self.client.app["cfg"] = replace(orig_cfg, max_images_per_turn=4)
+        try:
+            too_many = await self.solve(images=[IMAGE] * 5, model=AGY_MODEL)
+            self.assertEqual(too_many.status, 400)
+        finally:
+            self.client.app["cfg"] = orig_cfg
 
     async def test_auto_click_end_to_end_and_clean_bridge(self):
         r = await (
@@ -776,12 +786,12 @@ class DualEngineV13Test(IsolatedAsyncioTestCase):
         raw = (
             "【题目】多页长题干\n【答案】A, D\n【解析】跨页选择。\n"
             "【自动点击】\n"
-            '{"coord_space":"norm_1000","options":[{"label":"A","x":480,"y":720,"page":1},{"label":"D","x":490,"y":610,"page":3}],'
+            '{"coord_space":"norm_1000","options":[{"label":"A","x":480,"y":720,"page":1},{"label":"D","x":490,"y":610,"page":18}],'
             '"confirm_button":null,"next_button":{"label":"下一题","x":750,"y":910,"page":0},"can_continue":true,"note":""}'
         )
         cleaned, ac = parse_auto_click_block(raw)
         self.assertNotIn("coord_space", cleaned)
         self.assertIsNotNone(ac)
         self.assertEqual(ac["options"][0]["page"], 1)
-        self.assertEqual(ac["options"][1]["page"], 3)
+        self.assertEqual(ac["options"][1]["page"], 18)
         self.assertEqual(ac["next_button"]["page"], 0)

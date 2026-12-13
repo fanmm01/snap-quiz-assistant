@@ -12,6 +12,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
@@ -64,7 +66,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pillDockSupp: TextView
     private lateinit var pillDockScroll: TextView
     private lateinit var pillDockAuto: TextView
-    private lateinit var tvScrollMaxPages: TextView
+    private lateinit var etScrollMaxPages: EditText
     private lateinit var tvConnStatus: TextView
     private lateinit var tvOptMin: TextView
     private lateinit var tvOptMax: TextView
@@ -150,7 +152,7 @@ class MainActivity : AppCompatActivity() {
         pillDockSupp = findViewById(R.id.pillDockSupp)
         pillDockScroll = findViewById(R.id.pillDockScroll)
         pillDockAuto = findViewById(R.id.pillDockAuto)
-        tvScrollMaxPages = findViewById(R.id.tvScrollMaxPages)
+        etScrollMaxPages = findViewById(R.id.etScrollMaxPages)
         tvConnStatus = findViewById(R.id.tvConnStatus)
         tvOptMin = findViewById(R.id.tvOptMin)
         tvOptMax = findViewById(R.id.tvOptMax)
@@ -193,16 +195,30 @@ class MainActivity : AppCompatActivity() {
             FloatingQuizService.refreshQuickDockConfig()
         }
         setupQuickDockItemToggles()
-        tvScrollMaxPages.text = "${prefs.scrollMaxPages} 页"
-        findViewById<View>(R.id.btnPagesMinus).setOnClickListener {
-            val next = (prefs.scrollMaxPages - 1).coerceIn(2, 8)
-            prefs.scrollMaxPages = next
-            tvScrollMaxPages.text = "$next 页"
-        }
-        findViewById<View>(R.id.btnPagesPlus).setOnClickListener {
-            val next = (prefs.scrollMaxPages + 1).coerceIn(2, 8)
-            prefs.scrollMaxPages = next
-            tvScrollMaxPages.text = "$next 页"
+        etScrollMaxPages.setText(prefs.scrollMaxPages.toString())
+        etScrollMaxPages.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                val parsed = s?.toString()?.trim()?.toIntOrNull()
+                if (parsed != null && parsed >= 1) {
+                    prefs.scrollMaxPages = parsed
+                }
+            }
+        })
+        etScrollMaxPages.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) {
+                val parsed = etScrollMaxPages.text?.toString()?.trim()?.toIntOrNull()
+                if (parsed != null && parsed >= 1) {
+                    prefs.scrollMaxPages = parsed
+                    val normalized = parsed.toString()
+                    if (etScrollMaxPages.text?.toString() != normalized) {
+                        etScrollMaxPages.setText(normalized)
+                    }
+                } else {
+                    etScrollMaxPages.setText(prefs.scrollMaxPages.toString())
+                }
+            }
         }
 
         btnManageProvidersMain.setOnClickListener {
@@ -521,6 +537,12 @@ class MainActivity : AppCompatActivity() {
         prefs.bridgeMode = if (rbModeNew.isChecked) "new" else "append"
         prefs.allowTools = cbAllowTools.isChecked
         prefs.showQuickDock = cbShowQuickDock.isChecked
+        val parsedPages = etScrollMaxPages.text?.toString()?.trim()?.toIntOrNull()
+        if (parsedPages != null && parsedPages >= 1) {
+            prefs.scrollMaxPages = parsedPages
+        } else {
+            etScrollMaxPages.setText(prefs.scrollMaxPages.toString())
+        }
         val pos = spModel.selectedItemPosition
         currentModels.getOrNull(pos)?.let { prefs.setActiveModelId(it.id) }
     }

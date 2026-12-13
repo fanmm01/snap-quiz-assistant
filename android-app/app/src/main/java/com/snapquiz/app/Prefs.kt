@@ -138,8 +138,8 @@ class Prefs(context: Context) {
         set(value) = sp.edit().putInt(KEY_QUICK_DOCK_Y, value).apply()
 
     var scrollMaxPages: Int
-        get() = sp.getInt(KEY_SCROLL_MAX_PAGES, 4).coerceIn(2, 8)
-        set(value) = sp.edit().putInt(KEY_SCROLL_MAX_PAGES, value.coerceIn(2, 8)).apply()
+        get() = sp.getInt(KEY_SCROLL_MAX_PAGES, 4).coerceAtLeast(1)
+        set(value) = sp.edit().putInt(KEY_SCROLL_MAX_PAGES, value.coerceAtLeast(1)).apply()
 
     // v1.5.0: Unified Multi-Provider Coexistence (Self-hosted Gemini/Codex/Claude + Custom APIs)
     var activeProviderId: String

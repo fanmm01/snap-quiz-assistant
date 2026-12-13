@@ -114,7 +114,7 @@ class CodexQuizRunner:
             self.ws = await self.session.ws_connect(
                 cfg.codex_url,
                 headers=headers,
-                max_msg_size=cfg.max_image_bytes * 2 + 4194304,
+                max_msg_size=max(cfg.max_total_image_bytes * 2, cfg.max_image_bytes * 2) + 4194304,
             )
         else:
             opts: Dict[str, Any] = {}
@@ -143,7 +143,7 @@ class CodexQuizRunner:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
-                limit=cfg.max_image_bytes * 2 + 4194304,
+                limit=max(cfg.max_total_image_bytes * 2, cfg.max_image_bytes * 2) + 4194304,
                 **opts,
             )
         await self._rpc("initialize", {"clientInfo": {"name": "snapquiz", "version": "1.3.0"}})

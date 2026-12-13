@@ -1534,12 +1534,12 @@ class FloatingQuizService : Service() {
                 activeFollowupKindLabel = ""
                 activeFollowupUserText = ""
 
-                val maxPages = prefs.scrollMaxPages.coerceIn(1, 8)
+                val maxPages = prefs.scrollMaxPages.coerceAtLeast(1)
                 val canAutoScroll = prefs.autoScrollCapture &&
                     maxPages > 1 &&
                     SnapQuizScrollService.instance != null
                 if (canAutoScroll) {
-                    val collected = ArrayList<CapturedFrame>(maxPages).apply { add(frame) }
+                    val collected = ArrayList<CapturedFrame>(maxPages.coerceAtMost(16)).apply { add(frame) }
                     collectAutoScrollPages(runId, qNum, prevSessionId, collected, maxPages)
                 } else {
                     startAutoPilotSolveWithPages(runId, qNum, prevSessionId, listOf(frame))
@@ -2614,7 +2614,7 @@ class FloatingQuizService : Service() {
         scrollFollowupText = followupText
         scrollPreserveCollapsed = preserveCollapsed
         scrollStopRequested = false
-        scrollMaxPagesCurrent = prefs.scrollMaxPages
+        scrollMaxPagesCurrent = prefs.scrollMaxPages.coerceAtLeast(1)
         scrollBusyFrame = false
 
         val a11y = SnapQuizScrollService.instance

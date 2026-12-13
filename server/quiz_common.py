@@ -192,7 +192,7 @@ def _normalize_tap_target(obj: Any) -> Optional[Dict[str, Any]]:
     if "page" in obj and obj["page"] is not None:
         try:
             page = int(obj["page"])
-            if 0 <= page <= 12:
+            if page >= 0:
                 out["page"] = page
         except (TypeError, ValueError):
             pass

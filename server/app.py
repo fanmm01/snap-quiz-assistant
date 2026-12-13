@@ -55,7 +55,7 @@ async def handle_health(request: web.Request) -> web.Response:
         {
             "status": "ok",
             "service": "snap-quiz-server",
-            "version": "1.5.1",
+            "version": "1.5.2",
             "default_model": cfg.default_model,
             "allowed_models": list(cfg.allowed_models),
             "tool_policy": cfg.tool_policy,
@@ -260,7 +260,7 @@ async def _parse_solve_multipart(
                 break
             name = part.name or ""
             if name in ("image", "images"):
-                if len(images) >= cfg.max_images_per_turn:
+                if cfg.max_images_per_turn > 0 and len(images) >= cfg.max_images_per_turn:
                     raise web.HTTPBadRequest(
                         text=json.dumps(
                             {
@@ -635,7 +635,7 @@ def create_app(cfg: Optional[ServerConfig] = None) -> web.Application:
 def main() -> None:
     cfg = load_config()
     logger.info(
-        "Starting SnapQuiz v1.3.0 server on %s:%d | default_model=%s | models=%d | agy_max_turns=%d | codex_max_turns=%d | tool_policy=%s | bridge_group=%d (%s)",
+        "Starting SnapQuiz v1.5.2 server on %s:%d | default_model=%s | models=%d | agy_max_turns=%d | codex_max_turns=%d | tool_policy=%s | bridge_group=%d (%s)",
         cfg.bind_host,
         cfg.bind_port,
         cfg.default_model,

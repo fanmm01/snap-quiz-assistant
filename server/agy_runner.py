@@ -271,7 +271,7 @@ class AgyQuizRunner:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            limit=self.cfg.max_image_bytes * 2 + 4 * 1024 * 1024,
+            limit=max(self.cfg.max_total_image_bytes * 2, self.cfg.max_image_bytes * 2) + 4 * 1024 * 1024,
             **opts,
         )
         self.stderr_task = asyncio.create_task(self._drain_stderr(self.proc.stderr))

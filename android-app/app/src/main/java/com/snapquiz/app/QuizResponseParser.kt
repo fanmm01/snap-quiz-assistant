@@ -43,7 +43,7 @@ object QuizResponseParser {
         if (x.isNaN() || y.isNaN() || x < 0f || y < 0f) return null
         val page = if (obj.has("page") && !obj.isNull("page")) {
             val rawP = obj.optInt("page", -1)
-            if (rawP in 0..12) rawP else null
+            if (rawP >= 0) rawP else null
         } else {
             null
         }

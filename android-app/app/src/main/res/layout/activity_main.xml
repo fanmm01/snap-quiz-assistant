@@ -338,41 +338,34 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="滚屏截全图最大页数（触底自动提前停）"
+                    android:text="滚屏截全图最大页数（触底自动停，不设上限）"
                     android:textColor="#CBD5E1"
                     android:textSize="12.5sp" />
 
-                <TextView
-                    android:id="@+id/btnPagesMinus"
-                    android:layout_width="30dp"
-                    android:layout_height="30dp"
-                    android:background="@drawable/bg_btn_secondary"
+                <EditText
+                    android:id="@+id/etScrollMaxPages"
+                    android:layout_width="76dp"
+                    android:layout_height="36dp"
+                    android:background="@drawable/bg_input"
                     android:gravity="center"
-                    android:text="−"
-                    android:textColor="#F8FAFC"
-                    android:textSize="14sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/tvScrollMaxPages"
-                    android:layout_width="46dp"
-                    android:layout_height="wrap_content"
-                    android:gravity="center"
-                    android:text="4 页"
+                    android:hint="4"
+                    android:imeOptions="actionDone"
+                    android:inputType="number"
+                    android:maxLines="1"
+                    android:paddingHorizontal="8dp"
+                    android:text="4"
                     android:textColor="#38BDF8"
-                    android:textSize="13sp"
+                    android:textColorHint="#64748B"
+                    android:textSize="13.5sp"
                     android:textStyle="bold" />
 
                 <TextView
-                    android:id="@+id/btnPagesPlus"
-                    android:layout_width="30dp"
-                    android:layout_height="30dp"
-                    android:background="@drawable/bg_btn_secondary"
-                    android:gravity="center"
-                    android:text="+"
-                    android:textColor="#F8FAFC"
-                    android:textSize="14sp"
-                    android:textStyle="bold" />
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:text="页"
+                    android:textColor="#94A3B8"
+                    android:textSize="12.5sp" />
             </LinearLayout>
 
             <LinearLayout
