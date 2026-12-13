@@ -58,6 +58,10 @@ class Prefs(context: Context) {
             .let { if (it == "new") "new" else "append" }
         set(value) = sp.edit().putString(KEY_BRIDGE_MODE, if (value == "new") "new" else "append").apply()
 
+    var allowTools: Boolean
+        get() = sp.getBoolean(KEY_ALLOW_TOOLS, true)
+        set(value) = sp.edit().putBoolean(KEY_ALLOW_TOOLS, value).apply()
+
     fun getModels(): List<ModelOption> {
         val raw = sp.getString(KEY_MODELS_CACHE, null)
         if (!raw.isNullOrBlank()) {
@@ -109,6 +113,7 @@ class Prefs(context: Context) {
         private const val KEY_MODEL = "model_id"
         private const val KEY_BRIDGE_GROUP = "bridge_group_id"
         private const val KEY_BRIDGE_MODE = "bridge_mode"
+        private const val KEY_ALLOW_TOOLS = "allow_tools"
         private const val KEY_MODELS_CACHE = "models_cache_json"
 
         val DEFAULT_MODELS = listOf(

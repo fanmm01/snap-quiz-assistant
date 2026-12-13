@@ -33,7 +33,7 @@
                 android:background="@drawable/bg_badge_model"
                 android:paddingHorizontal="10dp"
                 android:paddingVertical="4dp"
-                android:text="v1.2.1"
+                android:text="v1.3.0"
                 android:textColor="#EFF6FF"
                 android:textSize="12sp"
                 android:textStyle="bold" />
@@ -124,6 +124,25 @@
                 android:background="@drawable/bg_input"
                 android:paddingHorizontal="8dp"
                 android:popupBackground="#1E293B" />
+
+            <CheckBox
+                android:id="@+id/cbAllowTools"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:buttonTint="#38BDF8"
+                android:checked="true"
+                android:text="允许编程/计算题沙箱验证与联网搜索"
+                android:textColor="#E2E8F0"
+                android:textSize="13sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="32dp"
+                android:text="常规题仍直接作答；遇到复杂代码/演算或需查证资料时允许在隔离沙箱内验证或联网搜索"
+                android:textColor="#94A3B8"
+                android:textSize="11.5sp" />
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -354,7 +373,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="提示：授权一次录屏权限即可连续刷题；收起浮球后得出答案会自动变为绿底选项，点击即可展开看解析；点击悬浮窗顶栏模型徽标可随时切换模型。"
+            android:text="提示：授权一次录屏权限即可连续刷题；支持「截屏追问」「文字追问」「长按/选词复制」；收起浮球后得出答案会自动变为绿底选项，点击即可展开看解析。"
             android:textColor="#64748B"
             android:textSize="12sp" />
 

@@ -1,8 +1,15 @@
-"""Run with python -m unittest discover -s server."""
+"""Run with: python3 -m unittest discover -s server -v"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
 import tempfile
 from dataclasses import replace
 from pathlib import Path
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 
 from aiohttp import FormData, web
@@ -10,36 +17,405 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from app import create_app
 from config import load_config
-from quiz_common import QuizError
+from quiz_common import QuizError, evaluate_agy_tool_permission
 
-MODEL = "codex:demo:low"
+CODEX_MODEL = "codex:demo:low"
+AGY_MODEL = "gemini-4-neon-medium"
+AGY_MODEL_2 = "gemini-4-neon-low"
+AGY_MODEL_3 = "claude-sonnet-5-5-medium"
 IMAGE = b"\x89PNG\r\n\x1a\n123456"
-TEXT = "【题目】1+1\n【答案】2\n【解析】相加"
+TEXT = "【题目】1+1=?\n【答案】2\n【解析】相加得 2"
+FOLLOWUP_TEXT = "【答案】102\n【解析】在 2 的基础上加 100 得 102"
 
 
-class DualEngineTest(IsolatedAsyncioTestCase):
+class PolicyGateTest(TestCase):
+    def test_sandboxed_allows_and_blocks(self):
+        with tempfile.TemporaryDirectory() as work:
+            # Allowed local computation & workspace file ops
+            ok, st, _ = evaluate_agy_tool_permission(
+                "run_command", {"CommandLine": 'python3 -c "print(123*456)"'},
+                work, allow_tools=True, calls_used=0, max_calls=6,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(st, "tool_running")
+
+            ok, st, _ = evaluate_agy_tool_permission(
+                "write_file", {"Path": os.path.join(work, "sol.py")},
+                work, allow_tools=True, calls_used=1, max_calls=6,
+            )
+            self.assertTrue(ok)
+
+            # Allowed normal public web search & public URL read
+            ok, st, _ = evaluate_agy_tool_permission(
+                "search_web", {"query": "Python timsort complexity"},
+                work, allow_tools=True, calls_used=1, max_calls=6,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(st, "web_search")
+
+            ok, st, _ = evaluate_agy_tool_permission(
+                "read_url_content", {"Url": "https://docs.python.org/3/library/bisect.html"},
+                work, allow_tools=True, calls_used=1, max_calls=6,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(st, "web_search")
+
+            # Blocked: path traversal & host paths
+            for bad_path in ("../secret.txt", "/etc/passwd", "/opt/snap-quiz-server/app.py"):
+                ok, st, _ = evaluate_agy_tool_permission(
+                    "read_file", {"Path": bad_path},
+                    work, allow_tools=True, calls_used=0, max_calls=6,
+                )
+                self.assertFalse(ok, f"Should block {bad_path}")
+                self.assertEqual(st, "path_blocked")
+
+            # Blocked: SSRF URLs
+            for bad_url in (
+                "http://127.0.0.1:8000/api/bridge_push_text",
+                "http://localhost:18765/health",
+                "http://169.254.169.254/latest/meta-data",
+                "http://10.0.0.5/admin",
+                "http://192.168.1.1/",
+                "file:///etc/passwd",
+            ):
+                ok, st, _ = evaluate_agy_tool_permission(
+                    "read_url_content", {"Url": bad_url},
+                    work, allow_tools=True, calls_used=0, max_calls=6,
+                )
+                self.assertFalse(ok, f"Should block {bad_url}")
+                self.assertEqual(st, "ssrf_blocked")
+
+            # Blocked: dangerous or host-reading shell commands
+            for bad_cmd in (
+                "cat /etc/passwd",
+                "ls /opt/snap-quiz-server",
+                "curl http://127.0.0.1:8000/health",
+                "sudo id",
+                "printenv",
+                "python3 ../escape.py",
+            ):
+                ok, st, _ = evaluate_agy_tool_permission(
+                    "run_command", {"CommandLine": bad_cmd},
+                    work, allow_tools=True, calls_used=0, max_calls=6,
+                )
+                self.assertFalse(ok, f"Should block {bad_cmd}")
+                self.assertEqual(st, "cmd_blocked")
+
+            # Blocked: non-quiz tools
+            for bad_tool in ("browser", "invoke_subagent", "swarm", "schedule", "mcp_foo"):
+                ok, st, _ = evaluate_agy_tool_permission(
+                    bad_tool, {}, work, allow_tools=True, calls_used=0, max_calls=6,
+                )
+                self.assertFalse(ok)
+                self.assertEqual(st, "tool_blocked")
+
+            # Budget limit
+            ok, st, _ = evaluate_agy_tool_permission(
+                "run_command", {"CommandLine": "python3 -c 'print(1)'"},
+                work, allow_tools=True, calls_used=6, max_calls=6,
+            )
+            self.assertFalse(ok)
+            self.assertEqual(st, "budget_exceeded")
+
+            # Strict disabled mode blocks everything
+            ok, st, _ = evaluate_agy_tool_permission(
+                "search_web", {"query": "test"},
+                work, allow_tools=False, calls_used=0, max_calls=6,
+            )
+            self.assertFalse(ok)
+            self.assertEqual(st, "tools_disabled")
+
+
+FAKE_AGY_ACP_SCRIPT = r'''
+import json, sys, time
+sys.stdin.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
+
+sessions = {}
+sess_seq = 0
+perm_seq = 0
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "promptCapabilities": {"image": True},
+                    "sessionCapabilities": {"close": {}},
+                },
+            },
+        })
+    elif method == "session/new":
+        sess_seq += 1
+        sid = f"acp-s-{sess_seq}"
+        sessions[sid] = {"model": "gemini-4-neon-medium", "turns": 0, "cwd": params.get("cwd", "")}
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": sid,
+                "models": {
+                    "currentModelId": "gemini-4-neon-medium",
+                    "availableModels": [
+                        {"modelId": "gemini-4-neon-medium"},
+                        {"modelId": "gemini-4-neon-low"},
+                        {"modelId": "claude-sonnet-5-5-medium"},
+                    ],
+                },
+            },
+        })
+    elif method == "session/set_model":
+        sid = params["sessionId"]
+        sessions[sid]["model"] = params["modelId"]
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/close":
+        sessions.pop(params.get("sessionId"), None)
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/cancel":
+        pass
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        st = sessions[sid]
+        st["turns"] += 1
+        prompt_items = params.get("prompt") or []
+        text = " ".join(p.get("text", "") for p in prompt_items if p.get("type") == "text")
+        has_img = any(p.get("type") == "image" and p.get("data") for p in prompt_items)
+
+        if "TRIGGER_STALL" in text:
+            # Wait for session/cancel notification then respond cancelled
+            for nxt in sys.stdin:
+                m2 = json.loads(nxt)
+                if m2.get("method") == "session/cancel":
+                    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                    break
+            continue
+
+        if "TRIGGER_SAFE_TOOL" in text:
+            perm_seq += 1
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": f"tc_{perm_seq}",
+                        "name": "run_command",
+                        "args": {"CommandLine": "python3 -c 'print(42)'"},
+                        "status": "in_progress",
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "id": f"perm_{perm_seq}",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": f"tc_{perm_seq}",
+                        "name": "run_command",
+                        "args": {"CommandLine": "python3 -c 'print(42)'"},
+                    },
+                    "options": [
+                        {"optionId": "allow", "kind": "allow_once"},
+                        {"optionId": "deny", "kind": "reject_once"},
+                    ],
+                },
+            })
+            resp_line = sys.stdin.readline()
+            resp_obj = json.loads(resp_line)
+            picked = ((resp_obj.get("result") or {}).get("outcome") or {}).get("optionId")
+            ans = "42" if picked == "allow" else "DENIED"
+            body = f"【题目】计算题\n【答案】{ans}\n【解析】tool_decision={picked}"
+        elif "TRIGGER_BAD_CMD" in text:
+            perm_seq += 1
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": f"tc_{perm_seq}",
+                        "name": "run_command",
+                        "args": {"CommandLine": "cat /etc/passwd"},
+                        "status": "in_progress",
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "id": f"perm_{perm_seq}",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": f"tc_{perm_seq}",
+                        "name": "run_command",
+                        "args": {"CommandLine": "cat /etc/passwd"},
+                    },
+                    "options": [
+                        {"optionId": "allow", "kind": "allow_once"},
+                        {"optionId": "deny", "kind": "reject_once"},
+                    ],
+                },
+            })
+            resp_line = sys.stdin.readline()
+            resp_obj = json.loads(resp_line)
+            picked = ((resp_obj.get("result") or {}).get("outcome") or {}).get("optionId")
+            if picked == "deny" and "严格零工具" in text:
+                # Wait for cancel
+                nxt = sys.stdin.readline()
+                send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                continue
+            body = f"【题目】安全测试\n【答案】B\n【解析】被拒绝后改用纯推理 decision={picked}"
+        elif "TRIGGER_SSRF" in text:
+            perm_seq += 1
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": f"tc_{perm_seq}",
+                        "name": "read_url_content",
+                        "args": {"Url": "http://127.0.0.1:8000/api/bridge_push_text"},
+                        "status": "in_progress",
+                    },
+                },
+            })
+            nxt = sys.stdin.readline()
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+            continue
+        elif "TRIGGER_WEB_SEARCH" in text:
+            perm_seq += 1
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": f"tc_{perm_seq}",
+                        "name": "search_web",
+                        "args": {"query": "Python 3.13 release date"},
+                        "status": "in_progress",
+                    },
+                },
+            })
+            body = "【题目】搜索题\n【答案】2024年10月\n【解析】通过联网搜索确认"
+        else:
+            body = (
+                f"【题目】sid={sid} turn={st['turns']} model={st['model']} img={has_img}\n"
+                f"【答案】T{st['turns']}\n"
+                f"【解析】上下文正常 sid={sid} model={st['model']}"
+            )
+
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": body},
+                },
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 120,
+                    "outputTokens": 30,
+                    "cachedReadTokens": 50 if st["turns"] > 1 else 0,
+                    "thoughtTokens": 10,
+                    "totalTokens": 150,
+                },
+            },
+        })
+'''
+
+
+class DualEngineV13Test(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.threads = []
         self.mode = "ok"
         self.calls = []
+        self.turn_inputs = []
+        self.bridge_pushes = []
         mock = web.Application()
-        mock.router.add_get("/", self.fake_server)
+        mock.router.add_get("/", self.fake_codex_server)
+        mock.router.add_post("/api/bridge_push_text", self.fake_bridge_push)
         remote = TestServer(mock)
         await remote.start_server()
         self.addAsyncCleanup(remote.close)
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        with patch.dict("os.environ", {"SNAPQUIZ_CODEX_MODELS": "demo:low"}, clear=True):
-            cfg = replace(load_config(), records_dir=tmp.name, updates_dir=tmp.name,
-                          codex_url=str(remote.make_url("/").with_scheme("ws")))
-        self.root = Path(tmp.name)
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+        self.fake_acp_path = self.root / "fake_agy_acp.py"
+        self.fake_acp_path.write_text(FAKE_AGY_ACP_SCRIPT, encoding="utf-8")
+
+        with patch.dict(
+            "os.environ",
+            {
+                "SNAPQUIZ_CODEX_MODELS": "demo:low,demo:high",
+                "SNAPQUIZ_TOOL_POLICY": "sandboxed",
+            },
+            clear=True,
+        ):
+            cfg = replace(
+                load_config(),
+                records_dir=str(self.root / "records"),
+                updates_dir=str(self.root / "updates"),
+                agy_home=str(self.root / "agy_home"),
+                agy_user="",
+                codex_url=str(remote.make_url("/").with_scheme("ws")),
+                logai_base_url=str(remote.make_url("/")).rstrip("/"),
+            )
+
         app = create_app(cfg)
         self.runner = app["runner"]
+        self.runner.agy._build_acp_command = lambda: [sys.executable, str(self.fake_acp_path)]
         self.client = TestClient(TestServer(app))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
 
-    async def fake_server(self, request):
+    async def fake_bridge_push(self, request):
+        body = await request.json()
+        self.bridge_pushes.append(body)
+        return web.json_response(
+            {
+                "status": "ok",
+                "ref": f"@file:{body.get('file_id', 'x')}",
+                "short_ref": "@1",
+                "name": body.get("name", "snapquiz.txt"),
+                "text_chars": len(body.get("content", "")),
+            }
+        )
+
+    async def fake_codex_server(self, request):
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         async for frame in ws:
@@ -51,176 +427,249 @@ class DualEngineTest(IsolatedAsyncioTestCase):
             p = req["params"]
             result = {}
             if method == "model/list":
-                result = {"data": [dict(id="demo", model="demo", inputModalities=["image"],
-                                       supportedReasoningEfforts=[dict(reasoningEffort="low")])]}
-            if method == "thread/start":
+                result = {
+                    "data": [
+                        {
+                            "id": "demo",
+                            "model": "demo",
+                            "inputModalities": ["image"],
+                            "supportedReasoningEfforts": [
+                                {"reasoningEffort": "low"},
+                                {"reasoningEffort": "high"},
+                            ],
+                        }
+                    ]
+                }
+            elif method == "thread/start":
                 self.threads.append(p)
-                result = dict(thread=dict(id=str(len(self.threads))), sandbox=dict(type="readOnly"),
-                              approvalPolicy="never")
-            if method == "turn/start":
+                sb_type = "workspaceWrite" if p.get("sandbox") == "workspace-write" else "readOnly"
+                result = {
+                    "thread": {"id": str(len(self.threads))},
+                    "sandbox": {"type": sb_type, "networkAccess": False},
+                    "approvalPolicy": "never",
+                }
+            elif method == "turn/start":
                 self.last = p
-                result = {"turn": {"id": "t"}}
-            await ws.send_json(dict(id=req["id"], result=result))
+                self.turn_inputs.append(p)
+                result = {"turn": {"id": f"t{len(self.turn_inputs)}"}}
+            await ws.send_json({"id": req["id"], "result": result})
+
             if method == "turn/start":
+                tid_turn = result["turn"]["id"]
+
                 async def event(name, **args):
-                    await ws.send_json(dict(method=name, params=dict(threadId=p["threadId"], **args)))
+                    await ws.send_json({"method": name, "params": {"threadId": p["threadId"], **args}})
+
                 if self.mode == "tool":
-                    await event("item/started", item=dict(type="commandExecution"))
-                elif self.mode == "ok":
+                    await event("item/started", item={"type": "commandExecution"})
                     await event("item/agentMessage/delta", delta=TEXT)
-                    await event("turn/completed", turn=dict(id="t", status="completed"))
+                    await event("turn/completed", turn={"id": tid_turn, "status": "completed"})
+                elif self.mode == "mcp_bad":
+                    await event("item/started", item={"type": "mcpToolCall"})
+                elif self.mode == "web_search":
+                    await event("item/started", item={"type": "webSearch"})
+                    await event("item/agentMessage/delta", delta=TEXT)
+                    await event("turn/completed", turn={"id": tid_turn, "status": "completed"})
+                elif self.mode == "stall":
+                    pass
+                else:
+                    body = FOLLOWUP_TEXT if len(self.turn_inputs) > 1 and "追问" in p["input"][0]["text"] else TEXT
+                    await event("item/agentMessage/delta", delta=body)
+                    await event("turn/completed", turn={"id": tid_turn, "status": "completed"})
         return ws
 
-    async def solve(self, stream=False, model=MODEL):
+    async def solve(
+        self,
+        *,
+        image: bytes | None = IMAGE,
+        model: str = CODEX_MODEL,
+        stream: bool = False,
+        session_id: str = "",
+        followup_text: str = "",
+        close_session_id: str = "",
+        extra_prompt: str = "",
+        allow_tools: str | None = None,
+    ):
         data = FormData()
-        data.add_field("image", IMAGE, filename="test.png")
+        if image is not None:
+            data.add_field("image", image, filename="test.png")
         data.add_field("model", model)
-        data.add_field("stream", str(stream))
+        data.add_field("stream", "1" if stream else "0")
+        if session_id:
+            data.add_field("session_id", session_id)
+        if followup_text:
+            data.add_field("followup_text", followup_text)
+        if close_session_id:
+            data.add_field("close_session_id", close_session_id)
+        if extra_prompt:
+            data.add_field("extra_prompt", extra_prompt)
+        if allow_tools is not None:
+            data.add_field("allow_tools", allow_tools)
         return await self.client.post("/api/solve", data=data)
 
-    async def test_models_and_both_response_formats(self):
-        models = await (await self.client.get("/api/models")).json()
-        self.assertEqual(models["models"][-1]["id"], MODEL)
-        self.assertIs(self.runner.engine(models["default_model"]), self.runner.agy)
-        self.assertEqual((await self.solve(model="codex:unknown")).status, 400)
-        warm = await self.client.post("/api/warmup", json={"model": MODEL})
-        self.assertEqual(warm.status, 200)
-        result = await (await self.solve()).json()
-        self.assertEqual(result["answer"], "2")
-        self.assertTrue(result["warm_hit"])
-        stream = await (await self.solve(True)).text()
-        self.assertIn("event: delta", stream)
-        self.assertIn("event: done", stream)
-        self.assertEqual(self.calls.count("initialize"), 1)
-        self.assertEqual(self.calls.count("thread/unsubscribe"), 2)
-        self.assertTrue(all(t["ephemeral"] and t["sandbox"] == "read-only" for t in self.threads))
-        self.assertEqual(self.last["threadId"], "2")
-        self.assertEqual(self.last["effort"], "low")
-        self.assertTrue(self.last["input"][1]["url"].startswith("data:image/png;base64,"))
-        self.assertEqual(next(self.root.glob("*.txt")).read_text("utf8").count("【答案】"), 2)
-
-    async def test_tool_interrupted_and_reconnect(self):
+    async def test_codex_sandboxed_tools_web_search_and_followup(self):
+        # Turn 1 with sandboxed tool execution + web search allowed
         self.mode = "tool"
-        self.assertEqual((await self.solve()).status, 502)
-        self.assertIn("turn/interrupt", self.calls)
-        self.assertFalse(list(self.root.glob("*.txt")))
+        r1 = await (await self.solve(model=CODEX_MODEL)).json()
+        self.assertEqual(r1["answer"], "2")
+        self.assertEqual(r1["tool_calls_used"], 1)
+        self.assertTrue(r1["session_id"])
+        self.assertEqual(r1["turn_index"], 1)
+        self.assertEqual(self.threads[-1]["sandbox"], "workspace-write")
+        self.assertEqual(self.threads[-1]["config"]["web_search"], "live")
+        self.assertTrue(self.threads[-1]["config"]["features.shell_tool"])
+
+        # Turn 2: text-only follow-up on SAME Codex thread (switching effort low -> high!)
         self.mode = "ok"
-        self.assertEqual((await self.solve()).status, 200)
-        self.assertEqual(self.calls.count("initialize"), 2)
+        r2 = await (
+            await self.solve(
+                image=None,
+                model="codex:demo:high",
+                session_id=r1["session_id"],
+                followup_text="再加 100 是多少？",
+            )
+        ).json()
+        self.assertEqual(r2["status"], "ok")
+        self.assertTrue(r2["is_followup"])
+        self.assertEqual(r2["turn_index"], 2)
+        self.assertEqual(r2["answer"], "102")
+        # Must reuse the exact same threadId ("1") without starting a second thread!
+        self.assertEqual(len(self.threads), 1)
+        self.assertEqual(self.last["threadId"], "1")
+        self.assertEqual(self.last["effort"], "high")
+        self.assertEqual(len(self.last["input"]), 1)  # text-only
 
-    async def test_effort_validation(self):
-        ids = ["codex:demo:" + e for e in ("max", "ultra", "persistent")]
-        cfg = replace(self.runner.cfg, allowed_models=tuple(ids))
-        self.assertEqual([cfg.model_short_label(i) for i in ids], ["Codex最大", "Codex超强", "Codex持续"])
-        with self.assertRaisesRegex(QuizError, "不支持所选推理强度"):
-            await self.runner.codex.ensure_warm(ids[0])
-        self.assertNotIn("turn/start", self.calls)
-        self.assertTrue((await self.runner.ensure_warm(MODEL))["warm"])
+        # Turn 3: screenshot supplement follow-up on SAME thread
+        self.mode = "web_search"
+        r3 = await (
+            await self.solve(
+                image=IMAGE,
+                model=CODEX_MODEL,
+                session_id=r1["session_id"],
+            )
+        ).json()
+        self.assertEqual(r3["turn_index"], 3)
+        self.assertEqual(r3["tool_calls_used"], 1)
+        self.assertEqual(len(self.threads), 1)
 
-    async def test_timeout(self):
-        self.mode = "stall"
-        engine = self.runner.codex
-        engine.cfg = replace(engine.cfg, timeout_sec=0.3)
-        with self.assertRaisesRegex(QuizError, "超时"):
-            async for _ in engine.solve_stream(IMAGE, MODEL):
-                pass
-        self.assertFalse(engine.warm_status()["warm"])
+        # Verify local archive AND mock logai Bridge upsert grouped Turn 1 + Follow-up 1 + Follow-up 2
+        rec_file = next((self.root / "records").glob("*.txt"))
+        content = rec_file.read_text("utf-8")
+        self.assertIn("## 第 1 题", content)
+        self.assertIn("### 追问 1（文字追问）", content)
+        self.assertIn("再加 100 是多少？", content)
+        self.assertIn("### 追问 2（截屏补充）", content)
+        self.assertEqual(len(self.bridge_pushes), 3)
+        self.assertEqual(self.bridge_pushes[-1]["mode"], "upsert")
+        self.assertEqual(self.bridge_pushes[0]["file_id"], self.bridge_pushes[-1]["file_id"])
+        self.assertIn("### 追问 2（截屏补充）", self.bridge_pushes[-1]["content"])
+
+        # Explicit session close must unsubscribe the thread
+        close_resp = await (await self.client.post("/api/session/close", json={"session_id": r1["session_id"]})).json()
+        self.assertTrue(close_resp["closed"])
+        self.assertEqual(self.calls.count("thread/unsubscribe"), 1)
+
+    async def test_codex_strict_zero_tool_and_mcp_block(self):
+        # When allow_tools=0, Codex uses read-only and blocks commandExecution
+        self.mode = "tool"
+        resp = await self.solve(model=CODEX_MODEL, allow_tools="0")
+        self.assertEqual(resp.status, 502)
+        self.assertEqual(self.threads[-1]["sandbox"], "read-only")
         self.assertIn("turn/interrupt", self.calls)
 
-    async def test_codex_uses_codex_max_turns_not_worker_max_turns(self):
-        engine = self.runner.codex
-        engine.cfg = replace(engine.cfg, worker_max_turns=1, codex_max_turns=5)
-        for _ in range(3):
-            res = await (await self.solve()).json()
-            self.assertEqual(res["answer"], "2")
-        # Should stay on the same single app-server connection across 3 turns
-        self.assertEqual(self.calls.count("initialize"), 1)
-        self.assertEqual(engine.warm_status()["max_turns"], 5)
+        # Even in sandboxed mode, mcpToolCall is ALWAYS rejected
+        self.mode = "mcp_bad"
+        resp2 = await self.solve(model=CODEX_MODEL, allow_tools="1")
+        self.assertEqual(resp2.status, 502)
 
+    async def test_agy_acp_multimodel_followup_tools_and_cross_engine(self):
+        # Warmup agy acp once
+        warm = await self.client.post("/api/warmup", json={"model": AGY_MODEL})
+        self.assertEqual(warm.status, 200)
 
-class AgyStandbyHandoffTest(IsolatedAsyncioTestCase):
-    async def test_double_buffered_standby_eliminates_rollover_cold_start(self):
-        import asyncio
-        import json
-        import os
-        import sys
-        from agy_runner import AgyQuizRunner
+        # Q1 on Neon Medium (inline base64 image, warm_hit=True)
+        r1 = await (await self.solve(model=AGY_MODEL)).json()
+        self.assertEqual(r1["status"], "ok")
+        self.assertTrue(r1["warm_hit"])
+        self.assertEqual(r1["turn_index"], 1)
+        self.assertIn("img=True", r1["question"])
+        sid1 = r1["session_id"]
+        self.assertTrue(sid1)
 
-        fake_script = r'''
-import json, os, re, sys, time
-time.sleep(0.08)
-print(json.dumps({"event": "init", "init": {"model": "gemini-4-neon-medium"}}), flush=True)
-pid = os.getpid()
-turns = 0
-for line in sys.stdin:
-    msg = json.loads(line)
-    content = msg["message"]["content"]
-    m = re.search(r"\[ATTACHMENT FILES\]\s*\n-\s+(.+)", content)
-    img_path = m.group(1).strip()
-    turns += 1
-    print(json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "read_file", "tool_info": {"name": "read_file", "parameters": {"Path": img_path}}}}), flush=True)
-    resp = f"【题目】PID {pid} T{turns}\n【答案】C\n【解析】ok"
-    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": resp, "usage": {"input_tokens": 100 * turns, "output_tokens": 10 * turns, "total_tokens": 110 * turns}}}), flush=True)
-'''
-        with tempfile.TemporaryDirectory() as tmp:
-            script_path = Path(tmp) / "fake_agy.py"
-            script_path.write_text(fake_script, encoding="utf-8")
-            cfg = replace(
-                load_config(),
-                agy_bin=sys.executable,
-                agy_user="",
-                agy_home=tmp,
-                work_subdir="work",
-                worker_max_turns=2,
+        # Follow-up 1 (text-only) switching agy model in-process to Neon Low
+        r2 = await (
+            await self.solve(
+                image=None,
+                model=AGY_MODEL_2,
+                session_id=sid1,
+                followup_text="详细解释第 2 步",
             )
-            runner = AgyQuizRunner(cfg)
+        ).json()
+        self.assertEqual(r2["status"], "ok")
+        self.assertTrue(r2["is_followup"])
+        self.assertEqual(r2["turn_index"], 2)
+        # Same ACP sessionId reused!
+        self.assertIn("sid=acp-s-2", r2["question"])  # probe was s-1, Q1 was s-2
+        self.assertIn("turn=2", r2["question"])
+        self.assertIn(f"model={AGY_MODEL_2}", r2["question"])
+        self.assertIn("img=False", r2["question"])
 
-            orig_spawn = runner._spawn_worker
+        # Follow-up 2 (cross-engine switch: agy -> Codex!) should seamlessly carry prior context
+        self.mode = "ok"
+        r3 = await (
+            await self.solve(
+                image=None,
+                model=CODEX_MODEL,
+                session_id=sid1,
+                followup_text="换 Codex 再核对一次",
+            )
+        ).json()
+        self.assertEqual(r3["status"], "ok")
+        self.assertEqual(r3["turn_index"], 3)
+        self.assertIn("前序题目与对话上下文", self.last["input"][0]["text"])
 
-            async def fake_spawn(model: str):
-                work_root = os.path.join(cfg.agy_home, cfg.work_subdir)
-                os.makedirs(work_root, exist_ok=True)
-                work_dir = tempfile.mkdtemp(prefix="worker_", dir=work_root)
-                proc = await asyncio.create_subprocess_exec(
-                    sys.executable, str(script_path),
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    cwd=work_dir,
-                )
-                buf = bytearray()
-                t = asyncio.create_task(proc.stderr.read())
-                from agy_runner import _WarmAgyWorker
-                return _WarmAgyWorker(model=model, work_dir=work_dir, proc=proc, stderr_buf=buf, stderr_task=t)
+        # Q2 on Claude Sonnet (passing close_session_id to release old session) -> fresh ACP session s-3!
+        r4 = await (
+            await self.solve(
+                model=AGY_MODEL_3,
+                close_session_id=sid1,
+            )
+        ).json()
+        self.assertEqual(r4["status"], "ok")
+        self.assertEqual(r4["turn_index"], 1)
+        self.assertIn("sid=acp-s-3", r4["question"])
+        self.assertIn(f"model={AGY_MODEL_3}", r4["question"])
 
-            runner._spawn_worker = fake_spawn  # type: ignore[method-assign]
-            try:
-                async def run_one():
-                    res = None
-                    async for ev in runner.solve_stream(IMAGE, "gemini-4-neon-medium"):
-                        if ev["type"] == "result":
-                            res = ev
-                    assert res is not None
-                    return res
+    async def test_agy_acp_sandbox_tool_allow_graceful_deny_and_ssrf_block(self):
+        # 1. Safe python3 calculation allowed
+        r_ok = await (await self.solve(model=AGY_MODEL, extra_prompt="TRIGGER_SAFE_TOOL")).json()
+        self.assertEqual(r_ok["status"], "ok")
+        self.assertEqual(r_ok["answer"], "42")
+        self.assertEqual(r_ok["tool_calls_used"], 1)
 
-                # Turn 1: cold start (worker_turn=1), schedules standby pre-warm because turn_no >= max_turns - 1 (1 >= 1)
-                r1 = await run_one()
-                self.assertFalse(r1["warm_hit"])
-                self.assertEqual(r1["worker_turn"], 1)
+        # 2. Normal public web search allowed
+        r_ws = await (await self.solve(model=AGY_MODEL, extra_prompt="TRIGGER_WEB_SEARCH")).json()
+        self.assertEqual(r_ws["status"], "ok")
+        self.assertEqual(r_ws["tool_calls_used"], 1)
 
-                # Brief pause simulates user reading answer; standby finishes background init
-                await asyncio.sleep(0.25)
-                self.assertTrue(runner.warm_status()["standby_ready"])
+        # 3. Dangerous shell command in sandboxed mode gets graceful 'deny' so model still answers
+        r_deny = await (await self.solve(model=AGY_MODEL, extra_prompt="TRIGGER_BAD_CMD")).json()
+        self.assertEqual(r_deny["status"], "ok")
+        self.assertIn("decision=deny", r_deny["explanation"])
+        self.assertEqual(r_deny["tool_calls_used"], 0)
 
-                # Turn 2: reuses worker 1, hits max_turns=2, promotes already-initialized standby!
-                r2 = await run_one()
-                self.assertTrue(r2["warm_hit"])
-                self.assertEqual(r2["worker_turn"], 2)
+        # 4. SSRF read_url_content to 127.0.0.1 is immediately aborted (HTTP 502)
+        resp_ssrf = await self.solve(model=AGY_MODEL, extra_prompt="TRIGGER_SSRF")
+        self.assertEqual(resp_ssrf.status, 502)
+        # Subsequent normal question still works on the warm process!
+        r_after = await (await self.solve(model=AGY_MODEL)).json()
+        self.assertEqual(r_after["status"], "ok")
 
-                # Turn 3 (the rollover turn!): MUST be warm_hit=True on a brand-new fresh worker (worker_turn=1, new PID)!
-                r3 = await run_one()
-                self.assertTrue(r3["warm_hit"])
-                self.assertEqual(r3["worker_turn"], 1)
-                self.assertNotEqual(r1["question"].split()[1], r3["question"].split()[1])
-            finally:
-                await runner.shutdown()
+    async def test_agy_acp_timeout_cancel_and_recover(self):
+        self.runner.agy.cfg = replace(self.runner.agy.cfg, timeout_sec=0.4)
+        resp = await self.solve(model=AGY_MODEL, extra_prompt="TRIGGER_STALL")
+        self.assertEqual(resp.status, 502)
+        # Restore normal timeout; process should recover cleanly
+        self.runner.agy.cfg = replace(self.runner.agy.cfg, timeout_sec=30)
+        r_ok = await (await self.solve(model=AGY_MODEL)).json()
+        self.assertEqual(r_ok["status"], "ok")

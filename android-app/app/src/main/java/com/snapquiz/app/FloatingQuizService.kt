@@ -6,6 +6,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -21,7 +23,11 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -39,6 +45,20 @@ import kotlin.math.hypot
 
 class FloatingQuizService : Service() {
 
+    private data class TurnRecord(
+        val turnIndex: Int,
+        val kindLabel: String,
+        val userText: String,
+        val model: String,
+        val question: String,
+        val answer: String,
+        val explanation: String,
+        val rawText: String,
+        val durationSeconds: Double,
+        val warmHit: Boolean,
+        val toolCallsUsed: Int
+    )
+
     private lateinit var prefs: Prefs
     private lateinit var windowManager: WindowManager
     private lateinit var captureManager: ScreenCaptureManager
@@ -48,7 +68,7 @@ class FloatingQuizService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var solveJob: Job? = null
 
-    private var rootView: View? = null
+    private var rootView: OverlayRootLayout? = null
     private var layoutParams: WindowManager.LayoutParams? = null
 
     // UI views
@@ -70,6 +90,7 @@ class FloatingQuizService : Service() {
     private lateinit var svStreamPreview: MaxHeightScrollView
     private lateinit var tvStreamPreview: TextView
 
+    private lateinit var tvTurnBadge: TextView
     private lateinit var tvDuration: TextView
     private lateinit var tvAnswer: TextView
     private lateinit var svExplanation: MaxHeightScrollView
@@ -78,24 +99,45 @@ class FloatingQuizService : Service() {
     private lateinit var tvQuestionText: TextView
     private lateinit var tvBridgeStatus: TextView
 
+    private lateinit var paneTextFollowup: View
+    private lateinit var etFollowupInput: EditText
+    private lateinit var cbAttachScreenshot: CheckBox
+
     private lateinit var tvErrorMsg: TextView
+    private lateinit var btnErrorBack: Button
     private lateinit var btnErrorRetry: Button
 
     private var isCollapsed = false
     private var needsReauth = false
+    private var isInputFocused = false
+    private var savedYBeforeInput: Int? = null
     private val streamBuffer = StringBuilder()
+
+    // Active question multi-turn session state
+    private var currentSessionId: String? = null
+    private var currentQuestionText: String = ""
+    private var lastValidBubbleAnswer: String? = null
+    private val sessionTurns = ArrayList<TurnRecord>()
+
+    // Track in-flight / last request kind for smart cancel & retry
+    private var activeRequestIsFollowup = false
+    private var activeFollowupKindLabel = ""
+    private var activeFollowupUserText = ""
+    private var lastFailedFollowupText: String? = null
+    private var lastFailedFollowupHadImage: Boolean = false
 
     private enum class BubbleMode { IDLE, BUSY, ANSWER_GREEN }
 
     override fun onCreate() {
         super.onCreate()
         isRunning = true
+        activeInstance = this
         prefs = Prefs(this)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         captureManager = ScreenCaptureManager(this) {
             needsReauth = true
             apiClient.cancelCurrent()
-            showError("录屏会话已结束，请重新授权截屏权限", reauth = true)
+            showError("录屏会话已结束，请重新授权截屏权限", reauth = true, canReturnResult = false)
         }
     }
 
@@ -190,8 +232,22 @@ class FloatingQuizService : Service() {
     private fun ensureOverlayAttached() {
         if (rootView != null) return
 
-        val view = LayoutInflater.from(this).inflate(R.layout.layout_floating_quiz, null)
+        val view = LayoutInflater.from(this).inflate(R.layout.layout_floating_quiz, null) as OverlayRootLayout
         rootView = view
+
+        view.onBackPressedWhileFocused = {
+            if (isInputFocused) {
+                hideTextFollowupInput()
+                true
+            } else {
+                false
+            }
+        }
+        view.onOutsideTouch = {
+            if (isInputFocused) {
+                hideTextFollowupInput()
+            }
+        }
 
         bubbleContainer = view.findViewById(R.id.bubbleContainer)
         tvBubbleLabel = view.findViewById(R.id.tvBubbleLabel)
@@ -211,6 +267,7 @@ class FloatingQuizService : Service() {
         svStreamPreview = view.findViewById(R.id.svStreamPreview)
         tvStreamPreview = view.findViewById(R.id.tvStreamPreview)
 
+        tvTurnBadge = view.findViewById(R.id.tvTurnBadge)
         tvDuration = view.findViewById(R.id.tvDuration)
         tvAnswer = view.findViewById(R.id.tvAnswer)
         svExplanation = view.findViewById(R.id.svExplanation)
@@ -219,7 +276,12 @@ class FloatingQuizService : Service() {
         tvQuestionText = view.findViewById(R.id.tvQuestionText)
         tvBridgeStatus = view.findViewById(R.id.tvBridgeStatus)
 
+        paneTextFollowup = view.findViewById(R.id.paneTextFollowup)
+        etFollowupInput = view.findViewById(R.id.etFollowupInput)
+        cbAttachScreenshot = view.findViewById(R.id.cbAttachScreenshot)
+
         tvErrorMsg = view.findViewById(R.id.tvErrorMsg)
+        btnErrorBack = view.findViewById(R.id.btnErrorBack)
         btnErrorRetry = view.findViewById(R.id.btnErrorRetry)
 
         // Model pill click toggles inline model picker bar
@@ -233,14 +295,66 @@ class FloatingQuizService : Service() {
             }
         }
 
-        // Button handlers
+        // Quick 1-tap whole-section copy + long-press native partial selection sheet
+        view.findViewById<View>(R.id.btnCopyAnswer).setOnClickListener {
+            copyToClipboard("SnapQuiz 答案", tvAnswer.text?.toString().orEmpty())
+        }
+        view.findViewById<View>(R.id.btnCopyExplanation).setOnClickListener {
+            copyToClipboard("SnapQuiz 解析", tvExplanation.text?.toString().orEmpty())
+        }
+        tvAnswer.setOnLongClickListener {
+            openTextSelectSheet("answer")
+            true
+        }
+        tvExplanation.setOnLongClickListener {
+            openTextSelectSheet("explanation")
+            true
+        }
+        view.findViewById<View>(R.id.btnSelectCopy).setOnClickListener {
+            openTextSelectSheet("explanation")
+        }
+
+        // Follow-up controls
+        view.findViewById<View>(R.id.btnScreenshotFollowup).setOnClickListener {
+            hideTextFollowupInput()
+            triggerScreenshotFollowup(followupText = null)
+        }
+        view.findViewById<View>(R.id.btnTextFollowup).setOnClickListener {
+            if (paneTextFollowup.visibility == View.VISIBLE) {
+                hideTextFollowupInput()
+            } else {
+                showTextFollowupInput()
+            }
+        }
+        view.findViewById<View>(R.id.btnCancelTextFollowup).setOnClickListener {
+            hideTextFollowupInput()
+        }
+        view.findViewById<View>(R.id.btnSendTextFollowup).setOnClickListener {
+            submitTextFollowup()
+        }
+        etFollowupInput.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEND) {
+                submitTextFollowup()
+                true
+            } else {
+                false
+            }
+        }
+
+        // Core buttons
         view.findViewById<View>(R.id.btnCollapse).setOnClickListener { setCollapsed(true) }
         view.findViewById<View>(R.id.btnResultCollapse).setOnClickListener { setCollapsed(true) }
         view.findViewById<View>(R.id.btnClose).setOnClickListener { stopSelf() }
-        view.findViewById<View>(R.id.btnStartSolve).setOnClickListener { triggerCaptureAndSolve() }
-        view.findViewById<View>(R.id.btnNextQuestion).setOnClickListener { triggerCaptureAndSolve() }
-        view.findViewById<View>(R.id.btnCancelSolve).setOnClickListener { cancelSolveAndReturnIdle() }
-        view.findViewById<View>(R.id.btnErrorBack).setOnClickListener { showIdle() }
+        view.findViewById<View>(R.id.btnStartSolve).setOnClickListener { triggerNewQuestionCapture() }
+        view.findViewById<View>(R.id.btnNextQuestion).setOnClickListener { triggerNewQuestionCapture() }
+        view.findViewById<View>(R.id.btnCancelSolve).setOnClickListener { cancelSolve() }
+        btnErrorBack.setOnClickListener {
+            if (sessionTurns.isNotEmpty() && !needsReauth) {
+                restoreResultPane()
+            } else {
+                showIdle()
+            }
+        }
         btnErrorRetry.setOnClickListener {
             if (needsReauth) {
                 val i = Intent(this, MainActivity::class.java).apply {
@@ -248,8 +362,17 @@ class FloatingQuizService : Service() {
                 }
                 startActivity(i)
                 stopSelf()
+            } else if (activeRequestIsFollowup && !currentSessionId.isNullOrBlank()) {
+                val retryText = lastFailedFollowupText
+                if (lastFailedFollowupHadImage) {
+                    triggerScreenshotFollowup(retryText)
+                } else if (!retryText.isNullOrBlank()) {
+                    startFollowupTextRequest(retryText)
+                } else {
+                    triggerScreenshotFollowup(null)
+                }
             } else {
-                triggerCaptureAndSolve()
+                triggerNewQuestionCapture()
             }
         }
         btnToggleQuestion.setOnClickListener {
@@ -285,6 +408,122 @@ class FloatingQuizService : Service() {
         }
         layoutParams = params
         windowManager.addView(view, params)
+    }
+
+    private fun copyToClipboard(label: String, text: String) {
+        if (text.isBlank()) {
+            Toast.makeText(this, "暂无可复制内容", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun openTextSelectSheet(focusSection: String) {
+        hideTextFollowupInput()
+        val ans = tvAnswer.text?.toString().orEmpty()
+        val exp = tvExplanation.text?.toString().orEmpty()
+        val q = currentQuestionText
+        if (ans.isBlank() && exp.isBlank()) {
+            Toast.makeText(this, "当前暂无可选择的解答内容", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val intent = Intent(this, TextSelectActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                )
+                putExtra(TextSelectActivity.EXTRA_ANSWER, ans)
+                putExtra(TextSelectActivity.EXTRA_EXPLANATION, exp)
+                putExtra(TextSelectActivity.EXTRA_QUESTION, q)
+                putExtra(TextSelectActivity.EXTRA_FOCUS_SECTION, focusSection)
+            }
+            startActivity(intent)
+        } catch (e: Throwable) {
+            copyToClipboard("SnapQuiz 解答", "【答案】\n$ans\n\n【解析】\n$exp")
+            Toast.makeText(this, "已直接复制完整答案与解析到剪贴板", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showTextFollowupInput() {
+        if (currentSessionId.isNullOrBlank()) {
+            Toast.makeText(this, "请先完成当前题目的首次截屏答题", Toast.LENGTH_SHORT).show()
+            return
+        }
+        paneModelPicker.visibility = View.GONE
+        paneTextFollowup.visibility = View.VISIBLE
+        setOverlayFocusable(true)
+        etFollowupInput.post {
+            etFollowupInput.requestFocus()
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.showSoftInput(etFollowupInput, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    private fun hideTextFollowupInput() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        if (::etFollowupInput.isInitialized) {
+            imm.hideSoftInputFromWindow(etFollowupInput.windowToken, 0)
+            etFollowupInput.clearFocus()
+        }
+        if (::paneTextFollowup.isInitialized) {
+            paneTextFollowup.visibility = View.GONE
+        }
+        if (isInputFocused) {
+            setOverlayFocusable(false)
+        }
+    }
+
+    private fun setOverlayFocusable(focusable: Boolean) {
+        isInputFocused = focusable
+        val root = rootView ?: return
+        val params = layoutParams ?: return
+        val density = resources.displayMetrics.density
+
+        if (focusable) {
+            params.flags = (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()) or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+            params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN or
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+            val maxTopY = (56 * density).toInt()
+            if (params.y > maxTopY) {
+                savedYBeforeInput = params.y
+                params.y = maxTopY
+            }
+        } else {
+            params.flags = (params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) and
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH.inv()
+            params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
+            savedYBeforeInput?.let {
+                params.y = it
+                savedYBeforeInput = null
+            }
+        }
+        try {
+            windowManager.updateViewLayout(root, params)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun submitTextFollowup() {
+        val text = etFollowupInput.text?.toString()?.trim().orEmpty()
+        val withScreenshot = cbAttachScreenshot.isChecked
+        if (text.isEmpty() && !withScreenshot) {
+            Toast.makeText(this, "请输入追问内容，或勾选「附带当前截屏」", Toast.LENGTH_SHORT).show()
+            return
+        }
+        etFollowupInput.setText("")
+        cbAttachScreenshot.isChecked = false
+        hideTextFollowupInput()
+
+        if (withScreenshot) {
+            triggerScreenshotFollowup(text.ifBlank { null })
+        } else {
+            startFollowupTextRequest(text)
+        }
     }
 
     private fun refreshModelBadgeAndChips() {
@@ -341,9 +580,13 @@ class FloatingQuizService : Service() {
             setBackgroundResource(if (selected) R.drawable.bg_pill_model_active else R.drawable.bg_pill_model_item)
             setOnClickListener { action() }
         }
-        row.addView(chip, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { marginEnd = (6 * density).toInt() })
+        row.addView(
+            chip,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = (6 * density).toInt() }
+        )
         if (selected) chip.post {
             val scroll = row.parent as View
             scroll.scrollTo((chip.left + chip.right - scroll.width) / 2, 0)
@@ -412,6 +655,7 @@ class FloatingQuizService : Service() {
     private fun setCollapsed(collapsed: Boolean) {
         isCollapsed = collapsed
         if (collapsed) {
+            hideTextFollowupInput()
             paneModelPicker.visibility = View.GONE
         }
         bubbleContainer.visibility = if (collapsed) View.VISIBLE else View.GONE
@@ -457,13 +701,89 @@ class FloatingQuizService : Service() {
         }
     }
 
-    private fun triggerCaptureAndSolve() {
+    private fun triggerNewQuestionCapture() {
         if (!captureManager.isActive) {
             needsReauth = true
-            showError("录屏会话未就绪，请重新授权截屏权限", reauth = true)
+            showError("录屏会话未就绪，请重新授权截屏权限", reauth = true, canReturnResult = false)
             return
         }
 
+        hideTextFollowupInput()
+        val prevSessionId = currentSessionId
+        currentSessionId = null
+        currentQuestionText = ""
+        lastValidBubbleAnswer = null
+        sessionTurns.clear()
+
+        activeRequestIsFollowup = false
+        activeFollowupKindLabel = ""
+        activeFollowupUserText = ""
+        lastFailedFollowupText = null
+        lastFailedFollowupHadImage = false
+
+        captureCleanScreenshot { jpegBytes ->
+            executeSolveRequest(
+                jpegBytes = jpegBytes,
+                sessionId = null,
+                followupText = null,
+                closeSessionId = prevSessionId,
+                initialStatus = "正在上传截图 (${jpegBytes.size / 1024} KB)…"
+            )
+        }
+    }
+
+    private fun triggerScreenshotFollowup(followupText: String?) {
+        if (!captureManager.isActive) {
+            needsReauth = true
+            showError("录屏会话未就绪，请重新授权截屏权限", reauth = true, canReturnResult = false)
+            return
+        }
+        val sid = currentSessionId
+        if (sid.isNullOrBlank()) {
+            triggerNewQuestionCapture()
+            return
+        }
+
+        activeRequestIsFollowup = true
+        activeFollowupUserText = followupText.orEmpty()
+        activeFollowupKindLabel = if (followupText.isNullOrBlank()) "截屏补充" else "截屏+文字追问"
+        lastFailedFollowupText = followupText
+        lastFailedFollowupHadImage = true
+
+        captureCleanScreenshot { jpegBytes ->
+            executeSolveRequest(
+                jpegBytes = jpegBytes,
+                sessionId = sid,
+                followupText = followupText,
+                closeSessionId = null,
+                initialStatus = "正在上传补充截图 (${jpegBytes.size / 1024} KB)…"
+            )
+        }
+    }
+
+    private fun startFollowupTextRequest(followupText: String) {
+        val sid = currentSessionId
+        if (sid.isNullOrBlank()) {
+            Toast.makeText(this, "请先截屏完成首轮答题", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        activeRequestIsFollowup = true
+        activeFollowupUserText = followupText
+        activeFollowupKindLabel = "文字追问"
+        lastFailedFollowupText = followupText
+        lastFailedFollowupHadImage = false
+
+        executeSolveRequest(
+            jpegBytes = null,
+            sessionId = sid,
+            followupText = followupText,
+            closeSessionId = null,
+            initialStatus = "正在发送文字追问…"
+        )
+    }
+
+    private fun captureCleanScreenshot(onCaptured: (ByteArray) -> Unit) {
         solveJob?.cancel()
         apiClient.cancelCurrent()
         streamBuffer.setLength(0)
@@ -483,30 +803,49 @@ class FloatingQuizService : Service() {
                 // Step 3: Immediately restore overlay
                 root.visibility = View.VISIBLE
                 if (jpegBytes == null || jpegBytes.isEmpty()) {
-                    showError("截屏失败（未获取到画面帧），请重试", reauth = false)
+                    showError(
+                        "截屏失败（未获取到画面帧），请重试",
+                        reauth = false,
+                        canReturnResult = activeRequestIsFollowup && sessionTurns.isNotEmpty()
+                    )
                     return@finishCaptureAsJpeg
                 }
-                startSolveRequest(jpegBytes)
+                onCaptured(jpegBytes)
             }
         }, 160L)
     }
 
-    private fun startSolveRequest(jpegBytes: ByteArray) {
-        showAnalyzing("正在上传截图 (${jpegBytes.size / 1024} KB)…")
+    private fun executeSolveRequest(
+        jpegBytes: ByteArray?,
+        sessionId: String?,
+        followupText: String?,
+        closeSessionId: String?,
+        initialStatus: String
+    ) {
+        solveJob?.cancel()
+        apiClient.cancelCurrent()
+        paneModelPicker.visibility = View.GONE
+        showAnalyzing(initialStatus)
+
         val url = prefs.serverUrl
         val token = prefs.apiToken
         val model = prefs.modelId
         val bridgeGroup = prefs.bridgeGroupId
         val bridgeMode = prefs.bridgeMode
+        val allowTools = prefs.allowTools
 
         solveJob = serviceScope.launch {
-            apiClient.solveScreenshotBlocking(
+            apiClient.solveBlocking(
                 serverUrl = url,
                 token = token,
                 model = model,
                 bridgeGroupId = bridgeGroup,
                 bridgeMode = bridgeMode,
                 jpegBytes = jpegBytes,
+                sessionId = sessionId,
+                followupText = followupText,
+                closeSessionId = closeSessionId,
+                allowTools = allowTools,
                 listener = object : SolveStreamListener {
                     override fun onStatus(stage: String, message: String) {
                         mainHandler.post {
@@ -527,13 +866,17 @@ class FloatingQuizService : Service() {
 
                     override fun onDone(result: SolveResult) {
                         mainHandler.post {
-                            showResult(result)
+                            handleSolveDone(result)
                         }
                     }
 
                     override fun onError(message: String) {
                         mainHandler.post {
-                            showError(message, reauth = false)
+                            showError(
+                                message,
+                                reauth = false,
+                                canReturnResult = activeRequestIsFollowup && sessionTurns.isNotEmpty()
+                            )
                         }
                     }
                 }
@@ -541,13 +884,18 @@ class FloatingQuizService : Service() {
         }
     }
 
-    private fun cancelSolveAndReturnIdle() {
+    private fun cancelSolve() {
         solveJob?.cancel()
         apiClient.cancelCurrent()
-        showIdle()
+        if (activeRequestIsFollowup && sessionTurns.isNotEmpty()) {
+            restoreResultPane()
+        } else {
+            showIdle()
+        }
     }
 
     private fun showIdle() {
+        hideTextFollowupInput()
         updateBubble(BubbleMode.IDLE, "题")
         paneIdle.visibility = View.VISIBLE
         paneAnalyzing.visibility = View.GONE
@@ -556,6 +904,7 @@ class FloatingQuizService : Service() {
     }
 
     private fun showAnalyzing(initialStatus: String) {
+        hideTextFollowupInput()
         streamBuffer.setLength(0)
         updateBubble(BubbleMode.BUSY, "…")
         tvStageStatus.text = initialStatus
@@ -567,23 +916,90 @@ class FloatingQuizService : Service() {
         paneError.visibility = View.GONE
     }
 
-    private fun showResult(res: SolveResult) {
-        tvFloatModel.text = "${prefs.shortLabelFor(res.model)} ▾"
-        val warmTag = if (res.warmHit) "⚡" else ""
-        tvDuration.text = String.format(Locale.US, "%s%.1fs", warmTag, res.durationSeconds)
-        tvAnswer.text = res.answer.ifBlank { "（详见解析）" }
-        tvExplanation.text = res.explanation.ifBlank { res.rawText }
-
-        // Update collapsed bubble to GREEN with the extracted answer option itself!
-        val bubbleAns = extractBubbleAnswer(res.answer)
-        if (bubbleAns == null) {
-            updateBubble(BubbleMode.IDLE, "?")
-        } else {
-            updateBubble(BubbleMode.ANSWER_GREEN, bubbleAns)
+    private fun handleSolveDone(res: SolveResult) {
+        if (res.sessionId.isNotBlank()) {
+            currentSessionId = res.sessionId
+        }
+        val isFollowup = res.isFollowup && sessionTurns.isNotEmpty()
+        if (!isFollowup) {
+            sessionTurns.clear()
+            currentQuestionText = res.question
+        } else if (res.question.isNotBlank()) {
+            currentQuestionText = if (currentQuestionText.isBlank()) {
+                res.question
+            } else {
+                "$currentQuestionText\n\n[补充题干]\n${res.question}"
+            }
         }
 
-        if (res.question.isNotBlank()) {
-            tvQuestionText.text = res.question
+        val turnIdx = if (isFollowup) sessionTurns.size + 1 else 1
+        sessionTurns.add(
+            TurnRecord(
+                turnIndex = turnIdx,
+                kindLabel = if (isFollowup) activeFollowupKindLabel.ifBlank { "追问" } else "首轮",
+                userText = if (isFollowup) activeFollowupUserText else "",
+                model = res.model,
+                question = res.question,
+                answer = res.answer,
+                explanation = res.explanation,
+                rawText = res.rawText,
+                durationSeconds = res.durationSeconds,
+                warmHit = res.warmHit,
+                toolCallsUsed = res.toolCallsUsed
+            )
+        )
+
+        renderResult(res.bridge, scrollToBottom = isFollowup)
+    }
+
+    private fun restoreResultPane() {
+        if (sessionTurns.isEmpty()) {
+            showIdle()
+            return
+        }
+        val bubble = lastValidBubbleAnswer
+        if (bubble != null) {
+            updateBubble(BubbleMode.ANSWER_GREEN, bubble)
+        } else {
+            updateBubble(BubbleMode.IDLE, "题")
+        }
+        paneIdle.visibility = View.GONE
+        paneAnalyzing.visibility = View.GONE
+        paneResult.visibility = View.VISIBLE
+        paneError.visibility = View.GONE
+    }
+
+    private fun renderResult(bridge: BridgeInfo?, scrollToBottom: Boolean) {
+        val latest = sessionTurns.lastOrNull() ?: return
+        tvFloatModel.text = "${prefs.shortLabelFor(latest.model)} ▾"
+
+        val warmTag = if (latest.warmHit) "⚡" else ""
+        val toolTag = if (latest.toolCallsUsed > 0) " · 🛠${latest.toolCallsUsed}" else ""
+        tvDuration.text = String.format(Locale.US, "%s%.1fs%s", warmTag, latest.durationSeconds, toolTag)
+
+        if (sessionTurns.size > 1) {
+            tvTurnBadge.text = "追问${sessionTurns.size - 1}"
+            tvTurnBadge.visibility = View.VISIBLE
+        } else {
+            tvTurnBadge.visibility = View.GONE
+        }
+
+        tvAnswer.text = latest.answer.ifBlank { "（详见解析）" }
+        tvExplanation.text = buildCombinedExplanationText()
+
+        // Update collapsed bubble to GREEN with the extracted answer option
+        val bubbleAns = extractBubbleAnswer(latest.answer)
+        if (bubbleAns != null) {
+            lastValidBubbleAnswer = bubbleAns
+            updateBubble(BubbleMode.ANSWER_GREEN, bubbleAns)
+        } else if (lastValidBubbleAnswer != null) {
+            updateBubble(BubbleMode.ANSWER_GREEN, lastValidBubbleAnswer!!)
+        } else {
+            updateBubble(BubbleMode.IDLE, "?")
+        }
+
+        if (currentQuestionText.isNotBlank()) {
+            tvQuestionText.text = currentQuestionText
             tvQuestionText.visibility = View.GONE
             btnToggleQuestion.text = "▸ 查看已记录的题干"
             btnToggleQuestion.visibility = View.VISIBLE
@@ -592,35 +1008,88 @@ class FloatingQuizService : Service() {
             btnToggleQuestion.visibility = View.GONE
         }
 
-        val b = res.bridge
         tvBridgeStatus.text = when {
-            b == null -> "Bridge：未返回归档信息"
-            b.ok -> {
-                val noPart = if (b.questionNo > 0) "第${b.questionNo}题 · " else ""
-                "✓ 已存 logai Bridge: ${b.ref} ($noPart${b.name})"
+            bridge == null -> "Bridge：未返回归档信息"
+            bridge.ok -> {
+                val noPart = if (bridge.questionNo > 0) "第${bridge.questionNo}题" else ""
+                val fuPart = if (sessionTurns.size > 1) " · 含${sessionTurns.size - 1}次追问" else ""
+                "✓ 已同步 logai Bridge: ${bridge.ref} ($noPart$fuPart)"
             }
-            else -> "⚠ Bridge 归档失败（服务端已本地留档）: ${b.error}"
+            else -> "⚠ Bridge 归档失败（服务端已本地留档）: ${bridge.error}"
         }
 
-        svExplanation.post { svExplanation.scrollTo(0, 0) }
+        svExplanation.post {
+            if (scrollToBottom) {
+                svExplanation.fullScroll(ScrollView.FOCUS_DOWN)
+            } else {
+                svExplanation.scrollTo(0, 0)
+            }
+        }
         paneIdle.visibility = View.GONE
         paneAnalyzing.visibility = View.GONE
         paneResult.visibility = View.VISIBLE
         paneError.visibility = View.GONE
     }
 
-    private fun showError(msg: String, reauth: Boolean) {
+    private fun buildCombinedExplanationText(): String {
+        if (sessionTurns.isEmpty()) return ""
+        val sb = StringBuilder()
+        sessionTurns.forEachIndexed { idx, turn ->
+            val body = turn.explanation.ifBlank { turn.rawText }
+            if (idx == 0) {
+                sb.append(body)
+            } else {
+                sb.append("\n\n──────────────\n")
+                sb.append("▸ 追问 $idx（${turn.kindLabel} · ${prefs.shortLabelFor(turn.model)}）\n")
+                if (turn.userText.isNotBlank()) {
+                    sb.append("问：${turn.userText}\n")
+                }
+                if (turn.answer.isNotBlank()) {
+                    sb.append("答：${turn.answer}\n")
+                }
+                sb.append(body)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun showError(msg: String, reauth: Boolean, canReturnResult: Boolean) {
+        hideTextFollowupInput()
         updateBubble(BubbleMode.IDLE, "!")
         tvErrorMsg.text = msg
-        btnErrorRetry.text = if (reauth) "重新授权截屏" else "重试截屏答题"
+        btnErrorBack.text = if (canReturnResult) "返回原题" else "返回"
+        btnErrorRetry.text = when {
+            reauth -> "重新授权截屏"
+            canReturnResult -> "重试追问"
+            else -> "重试截屏答题"
+        }
         paneIdle.visibility = View.GONE
         paneAnalyzing.visibility = View.GONE
         paneResult.visibility = View.GONE
         paneError.visibility = View.VISIBLE
     }
 
+    private fun setTemporarilyHiddenInternal(hidden: Boolean) {
+        mainHandler.post {
+            val root = rootView ?: return@post
+            root.visibility = if (hidden) View.GONE else View.VISIBLE
+        }
+    }
+
     override fun onDestroy() {
         isRunning = false
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        val sidToClose = currentSessionId
+        if (!sidToClose.isNullOrBlank()) {
+            val url = prefs.serverUrl
+            val token = prefs.apiToken
+            Thread {
+                apiClient.closeSession(url, token, sidToClose)
+            }.start()
+        }
+        hideTextFollowupInput()
         solveJob?.cancel()
         apiClient.cancelCurrent()
         serviceScope.cancel()
@@ -649,6 +1118,13 @@ class FloatingQuizService : Service() {
 
         @Volatile
         var isRunning: Boolean = false
+
+        @Volatile
+        private var activeInstance: FloatingQuizService? = null
+
+        fun setOverlayTemporarilyHidden(hidden: Boolean) {
+            activeInstance?.setTemporarilyHiddenInternal(hidden)
+        }
 
         private val PREFIX_STRIP_RE = Regex("^(?:答案|正确答案|最终答案|选|选择|选项)\\s*[:：为是]?\\s*")
         private val MULTI_CHOICE_RE = Regex("^([A-H])(?:\\s*[,，、/\\s]+([A-H])){1,5}(?:\\b|[.。、\\s]|$)")

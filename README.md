@@ -2,13 +2,14 @@
 
 轻量级 Android 悬浮窗截屏答题工具：点击「开始」或「下一题」自动短暂隐藏悬浮窗并截取当前屏幕，上传至个人 Linux 服务器，调用远端 **agy 或 Codex**（支持一键切换多种模型，默认 `gemini-4-neon-medium` / Neon 中）进行流式分析答题，在悬浮窗展示**答案与解析**，收起浮球自动变为**绿底答案选项**，并自动将完整题目内容（`【题目】+【答案】+【解析】`）保存为 **`logai` Bridge** 文件。
 
-## 核心特性（v1.2.1）
+## 核心特性（v1.3.0）
 
-- **常驻预热 `agy` 双缓冲接力引擎（彻底消除每 6 轮冷启动）**：服务端维护常驻 `stream-json` Worker（默认每 6 轮轮换防上下文膨胀、15 分钟空闲回收）；进入倒数轮次时后台静默预热全新 Standby Worker（0 Token 消耗），满 6 轮瞬间 O(1) 无缝接力并异步销毁旧进程，同时保留每轮单截图 `read_file` 工具白名单；Codex 引擎每题独立 `ephemeral` 线程，默认支持 100 轮免重连（`SNAPQUIZ_CODEX_MAX_TURNS`）。
-- **收起态绿底答案浮球**：分析中可随时点「收起」，得出结论后浮球立即从蓝色 `题` / 天蓝 `…` 切换为**翠绿底色的答案选项本身**（如 `C`、`ACD`、`对`、`-1`），点击绿球即可展开查看完整解析。
-- **多模型快捷切换**：支持在主界面下拉框与**悬浮窗顶栏模型胶囊（`Neon中 ▾`）**内随时切换模型（默认 `gemini-4-neon-medium`，支持 Neon 低/中/高/极高、Hydrogen、Carbon、Claude Sonnet/Opus 等），切换后自动后台预热对应 Worker。
+- **常驻 `agy acp` 引擎重构（与 `Codex` 双引擎对称）**：以单一常驻 `agy acp --sandbox` stdio JSON-RPC 服务替代旧 `stream-json` 轮换，原生内联 Base64 传图（零磁盘写图、免 `read_file` 往返）、每题 `session/new`（`0.03s`）独立隔离、同进程 `session/set_model`（`0.00s` 秒切全部 17 个 `agy` 模型），单进程支持 100 轮免重启（`SNAPQUIZ_AGY_MAX_TURNS=100`）。
+- **受控沙箱工具调用 + 正常联网搜索**：不再“一刀切”禁止工具；常规题直接极速作答，遇到编程题、算法验证或繁琐演算时允许模型在每题独立空 `0700` 沙箱目录内运行 `python3` / `g++` / `gcc` / `node` 验证，遇到时事或最新规范时允许正常公网搜索（`agy` `search_web` + 公网 `read_url_content`；`Codex` `web_search="live"` + 命令沙箱无网隔离），同时拦截宿主机敏感路径、SSRF 与 MCP/外部插件（单轮上限 6 次，App 首页可随时开关）。
+- **截屏追问（补充） & 文字追问**：在同一题目会话内支持「📷 截屏追问」（翻页/下滚补全长题干或代码片段）与「💬 文字追问」（悬浮窗内动态焦点输入框，支持勾选「附带当前截屏」图文联合追问，结束自动归还焦点给底层 App），追问中切换模型/引擎无缝续聊，并原地追加归档至 `logai` Bridge 同一题目记录下。
+- **答案与解析自由选词复制**：卡片内提供答案/解析一键整段复制；点击「📋 选词复制」或长按答案/解析弹出轻量半透明原生选词面板（不切离底层 App、不入最近任务），调用 Android 原生拖拽选区手柄精准复制任意片段。
+- **收起态绿底答案浮球 & 两级模型选择器**：分析中可随时点「收起」，得出结论后浮球立即从蓝色 `题` / 天蓝 `…` 切换为**翠绿底色的答案选项本身**（如 `C`、`ACD`、`对`、`-1`）；顶栏模型胶囊支持按模型族与推理档位两级快速切换（共 70 组合）。
 - **双通道自动检测更新**：启动时自动静默检查新版本，支持设置页手动「检查更新」；优先走个人服务器 `/api/app/latest`（国内满速 + SHA-256 校验），不可达时自动降级至 Gitee / GitHub 公开 Release，应用内带进度下载并拉起覆盖安装。
-- **Android 10–16 悬浮窗连刷 & `logai` Bridge 归档**：单一持久 `MediaProjection` + `VirtualDisplay` + `ImageReader`（规避 Android 14+ 单次 Token 限制），自动抄录题干、答案与解析推送至 `logai` Bridge（支持按天原地追加或每题独立文件）。
 
 ## 目录结构
 
@@ -16,12 +17,12 @@
 snap-quiz-assistant/
 ├── server/                     # Linux 后端服务（Python 3.12 + aiohttp）
 │   ├── app.py                  # HTTP / SSE 服务、预热接口、模型列表与更新分发接口
-│   ├── quiz_runner.py          # 根据模型白名单分派请求
-│   ├── quiz_common.py          # 图片校验、题目格式与答案解析
+│   ├── quiz_runner.py          # 模型白名单分派 + 多轮追问会话管理与跨引擎续聊
+│   ├── quiz_common.py          # 图片校验、提示词模板与受控沙箱/联网策略门禁
 │   ├── list_tiers.py           # 列出当前账号可选的模型分档配置
-│   ├── codex_runner.py         # 常驻 Codex App Server 连接
-│   ├── agy_runner.py           # 常驻预热 agy Worker + 降权沙箱 + 实时工具白名单
-│   ├── bridge_archiver.py      # 本地留档 + logai Bridge 推送
+│   ├── codex_runner.py         # 常驻 Codex App Server 连接（多轮线程 + 沙箱/公网搜索）
+│   ├── agy_runner.py           # 常驻 agy acp --sandbox JSON-RPC 引擎（内联传图 + 策略门禁）
+│   ├── bridge_archiver.py      # 本地留档 + logai Bridge 首次写入与追问原地追加
 │   ├── config.py               # 环境变量、模型白名单与 Worker 回收策略
 │   └── snap-quiz.service       # systemd 守护单元示例
 └── android-app/                # Android 客户端源码（Kotlin + AndroidX Views）
@@ -38,7 +39,10 @@ snap-quiz-assistant/
    SNAPQUIZ_API_TOKEN=<你的随机强Token>
    SNAPQUIZ_DEFAULT_MODEL=gemini-4-neon-medium
    SNAPQUIZ_ALLOWED_MODELS=gemini-4-neon-low,gemini-4-neon-medium,gemini-4-neon-high,gemini-4-neon-xhigh,gemini-4-hydrogen-medium,gemini-4-hydrogen-high,gemini-4-carbon-medium,claude-sonnet-5-5-medium,claude-opus-5-5-medium
-   SNAPQUIZ_WORKER_MAX_TURNS=6
+   SNAPQUIZ_AGY_MAX_TURNS=100
+   SNAPQUIZ_CODEX_MAX_TURNS=100
+   SNAPQUIZ_TOOL_POLICY=sandboxed
+   SNAPQUIZ_MAX_TOOL_CALLS_PER_TURN=6
    SNAPQUIZ_WORKER_IDLE_SEC=900
    SNAPQUIZ_BRIDGE_GROUP_ID=<你的logai群号>
    SNAPQUIZ_BRIDGE_MODE=append

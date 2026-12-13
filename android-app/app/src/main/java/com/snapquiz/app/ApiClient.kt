@@ -29,6 +29,10 @@ data class SolveResult(
     val durationSeconds: Double,
     val warmHit: Boolean,
     val workerTurn: Int,
+    val sessionId: String,
+    val isFollowup: Boolean,
+    val turnIndex: Int,
+    val toolCallsUsed: Int,
     val bridge: BridgeInfo?
 )
 
@@ -131,7 +135,7 @@ class ApiClient {
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = 5000
-                readTimeout = 8000
+                readTimeout = 15000
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 if (token.isNotBlank()) {
                     setRequestProperty("Authorization", "Bearer $token")
@@ -148,27 +152,72 @@ class ApiClient {
         }
     }
 
-    fun solveScreenshotBlocking(
+    /**
+     * Fire-and-forget notification to release an active server-side quiz session.
+     */
+    fun closeSession(serverUrl: String, token: String, sessionId: String) {
+        val base = serverUrl.trim().trimEnd('/')
+        if (base.isEmpty() || base.contains("YOUR_SERVER_IP") || sessionId.isBlank()) return
+        var conn: HttpURLConnection? = null
+        try {
+            val payload = JSONObject().put("session_id", sessionId).toString().toByteArray(StandardCharsets.UTF_8)
+            conn = (URL("$base/api/session/close").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 4000
+                readTimeout = 5000
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                if (token.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+            }
+            conn.outputStream.use { it.write(payload) }
+            conn.responseCode
+        } catch (_: Throwable) {
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun solveBlocking(
         serverUrl: String,
         token: String,
         model: String,
         bridgeGroupId: String,
         bridgeMode: String,
-        jpegBytes: ByteArray,
+        jpegBytes: ByteArray? = null,
+        sessionId: String? = null,
+        followupText: String? = null,
+        closeSessionId: String? = null,
+        allowTools: Boolean = true,
         listener: SolveStreamListener
     ) {
         cancelCurrent()
 
         val base = serverUrl.trim().trimEnd('/')
         val boundary = "----SnapQuizApp" + UUID.randomUUID().toString().replace("-", "")
+        val fields = LinkedHashMap<String, String>()
+        fields["model"] = model
+        fields["bridge_group_id"] = bridgeGroupId
+        fields["bridge_mode"] = bridgeMode
+        fields["stream"] = "1"
+        fields["allow_tools"] = if (allowTools) "1" else "0"
+        if (!sessionId.isNullOrBlank()) {
+            fields["session_id"] = sessionId.trim()
+        }
+        if (!followupText.isNullOrBlank()) {
+            fields["followup_text"] = followupText.trim()
+        }
+        if (!closeSessionId.isNullOrBlank()) {
+            fields["close_session_id"] = closeSessionId.trim()
+        }
+
         val payload = buildMultipartBody(
             boundary = boundary,
-            fields = mapOf(
-                "model" to model,
-                "bridge_group_id" to bridgeGroupId,
-                "bridge_mode" to bridgeMode,
-                "stream" to "1"
-            ),
+            fields = fields,
             fileField = "image",
             fileName = "screenshot.jpg",
             mimeType = "image/jpeg",
@@ -183,7 +232,7 @@ class ApiClient {
                 doInput = true
                 useCaches = false
                 connectTimeout = 15000
-                readTimeout = 150000
+                readTimeout = 180000
                 setFixedLengthStreamingMode(payload.size)
                 setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
                 setRequestProperty("Accept", "text/event-stream")
@@ -193,7 +242,15 @@ class ApiClient {
             }
             activeConnection.set(conn)
 
-            listener.onStatus("uploading", "正在上传截图 (${jpegBytes.size / 1024} KB)…")
+            val uploadMsg = when {
+                jpegBytes != null && !sessionId.isNullOrBlank() ->
+                    "正在上传补充截图 (${jpegBytes.size / 1024} KB)…"
+                jpegBytes != null ->
+                    "正在上传截图 (${jpegBytes.size / 1024} KB)…"
+                else ->
+                    "正在发送文字追问…"
+            }
+            listener.onStatus("uploading", uploadMsg)
             conn.outputStream.use { os ->
                 os.write(payload)
                 os.flush()
@@ -261,6 +318,10 @@ class ApiClient {
                                             durationSeconds = obj.optDouble("duration_seconds", 0.0),
                                             warmHit = obj.optBoolean("warm_hit", false),
                                             workerTurn = obj.optInt("worker_turn", 1),
+                                            sessionId = obj.optString("session_id", sessionId.orEmpty()),
+                                            isFollowup = obj.optBoolean("is_followup", !sessionId.isNullOrBlank()),
+                                            turnIndex = obj.optInt("turn_index", 1),
+                                            toolCallsUsed = obj.optInt("tool_calls_used", 0),
                                             bridge = bridgeInfo
                                         )
                                     )
@@ -299,9 +360,9 @@ class ApiClient {
         fileField: String,
         fileName: String,
         mimeType: String,
-        fileBytes: ByteArray
+        fileBytes: ByteArray?
     ): ByteArray {
-        val out = ByteArrayOutputStream(fileBytes.size + 1024)
+        val out = ByteArrayOutputStream((fileBytes?.size ?: 0) + 1024)
         val crlf = "\r\n".toByteArray(StandardCharsets.UTF_8)
 
         for ((k, v) in fields) {
@@ -311,14 +372,16 @@ class ApiClient {
             out.write(crlf)
         }
 
-        out.write("--$boundary\r\n".toByteArray(StandardCharsets.UTF_8))
-        out.write(
-            "Content-Disposition: form-data; name=\"$fileField\"; filename=\"$fileName\"\r\n"
-                .toByteArray(StandardCharsets.UTF_8)
-        )
-        out.write("Content-Type: $mimeType\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
-        out.write(fileBytes)
-        out.write(crlf)
+        if (fileBytes != null && fileBytes.isNotEmpty()) {
+            out.write("--$boundary\r\n".toByteArray(StandardCharsets.UTF_8))
+            out.write(
+                "Content-Disposition: form-data; name=\"$fileField\"; filename=\"$fileName\"\r\n"
+                    .toByteArray(StandardCharsets.UTF_8)
+            )
+            out.write("Content-Type: $mimeType\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+            out.write(fileBytes)
+            out.write(crlf)
+        }
         out.write("--$boundary--\r\n".toByteArray(StandardCharsets.UTF_8))
         return out.toByteArray()
     }

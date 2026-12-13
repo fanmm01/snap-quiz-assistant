@@ -28,6 +28,14 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".TextSelectActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.snapquiz.app.overlay"
+            android:theme="@style/Theme.SnapQuiz.TranslucentSheet" />
+
         <service
             android:name=".FloatingQuizService"
             android:enabled="true"

@@ -1,4 +1,4 @@
-"""Persist solved questions locally and sync them into logai's Bridge cache."""
+"""Persist solved questions (and follow-ups) locally and sync them into logai's Bridge cache."""
 
 from __future__ import annotations
 
@@ -58,6 +58,43 @@ def _format_entry(
     return "\n".join(lines)
 
 
+def _format_followup_entry(
+    *,
+    followup_no: int,
+    kind: str,
+    timestamp_str: str,
+    model: str,
+    user_text: str,
+    question: str,
+    answer: str,
+    explanation: str,
+    raw_text: str,
+) -> str:
+    lines = [
+        f"### 追问 {followup_no}（{kind}） | {timestamp_str} | {model}",
+        "",
+    ]
+    if user_text and user_text.strip():
+        lines.append(f"> 追问内容：{user_text.strip()}")
+        lines.append("")
+    if question:
+        lines.extend(["【补充题干】", question, ""])
+    if answer or explanation:
+        lines.extend(
+            [
+                "【答案】",
+                answer or "（无）",
+                "",
+                "【解析】",
+                explanation or raw_text,
+            ]
+        )
+    else:
+        lines.append(raw_text)
+    lines.append("")
+    return "\n".join(lines)
+
+
 class BridgeArchiver:
     """Writes durable UTF-8 question archives and pushes them to logai Bridge."""
 
@@ -65,6 +102,69 @@ class BridgeArchiver:
         self.cfg = cfg
         self._lock = asyncio.Lock()
         os.makedirs(self.cfg.records_dir, exist_ok=True)
+
+    async def _push_to_bridge(
+        self,
+        *,
+        group_id: int,
+        mode: str,
+        push_mode: str,
+        bridge_name: str,
+        file_id: str,
+        payload_content: str,
+        local_path: str,
+        question_no: int,
+    ) -> Dict[str, Any]:
+        url = f"{self.cfg.logai_base_url}/api/bridge_push_text"
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        if self.cfg.logai_bridge_token:
+            headers["Authorization"] = self.cfg.logai_bridge_token
+
+        req_body = {
+            "group_id": group_id,
+            "name": bridge_name,
+            "content": payload_content,
+            "mode": push_mode,
+            "file_id": file_id,
+        }
+
+        base_meta = {
+            "group_id": group_id,
+            "mode": mode,
+            "question_no": question_no,
+            "local_path": local_path,
+            "file_id": file_id,
+            "bridge_name": bridge_name,
+        }
+
+        try:
+            timeout = aiohttp.ClientTimeout(total=10)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(url, json=req_body, headers=headers) as resp:
+                    data = await resp.json(content_type=None)
+                    if resp.status != 200 or data.get("status") != "ok":
+                        return {
+                            **base_meta,
+                            "ok": False,
+                            "error": f"logai bridge 返回异常 (HTTP {resp.status}): {data}",
+                        }
+                    return {
+                        **base_meta,
+                        "ok": True,
+                        "ref": data.get("ref", ""),
+                        "short_ref": data.get("short_ref", ""),
+                        "name": data.get("name", bridge_name),
+                        "content_key": data.get("content_key", ""),
+                        "content_url": data.get("content_url", ""),
+                        "file_path": data.get("file_path", ""),
+                        "text_chars": data.get("text_chars", len(payload_content)),
+                    }
+        except Exception as exc:
+            return {
+                **base_meta,
+                "ok": False,
+                "error": f"连接 logai bridge 失败: {exc}",
+            }
 
     async def archive_question(
         self,
@@ -152,54 +252,84 @@ class BridgeArchiver:
                 push_mode = "new"
                 payload_content = entry
 
-        # Push to local logai Bridge API
-        url = f"{self.cfg.logai_base_url}/api/bridge_push_text"
-        headers: Dict[str, str] = {"Content-Type": "application/json"}
-        if self.cfg.logai_bridge_token:
-            headers["Authorization"] = self.cfg.logai_bridge_token
+        return await self._push_to_bridge(
+            group_id=eff_group,
+            mode=eff_mode,
+            push_mode=push_mode,
+            bridge_name=bridge_name,
+            file_id=file_id,
+            payload_content=payload_content,
+            local_path=local_path,
+            question_no=question_no,
+        )
 
-        req_body = {
-            "group_id": eff_group,
-            "name": bridge_name,
-            "content": payload_content,
-            "mode": push_mode,
-            "file_id": file_id,
-        }
+    async def archive_followup(
+        self,
+        *,
+        bridge_ctx: Dict[str, Any],
+        followup_no: int,
+        kind: str,
+        user_text: str,
+        model: str,
+        question: str,
+        answer: str,
+        explanation: str,
+        raw_text: str,
+    ) -> Dict[str, Any]:
+        """Append a follow-up turn under the original question and upsert to logai Bridge."""
+        local_path = str(bridge_ctx.get("local_path") or "").strip()
+        eff_group = int(bridge_ctx.get("group_id") or self.cfg.default_bridge_group_id)
+        eff_mode = str(bridge_ctx.get("mode") or self.cfg.default_bridge_mode)
+        bridge_name = str(bridge_ctx.get("bridge_name") or bridge_ctx.get("name") or "").strip()
+        file_id = str(bridge_ctx.get("file_id") or "").strip()
+        question_no = int(bridge_ctx.get("question_no") or 1)
 
-        try:
-            timeout = aiohttp.ClientTimeout(total=10)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, json=req_body, headers=headers) as resp:
-                    data = await resp.json(content_type=None)
-                    if resp.status != 200 or data.get("status") != "ok":
-                        return {
-                            "ok": False,
-                            "error": f"logai bridge 返回异常 (HTTP {resp.status}): {data}",
-                            "local_path": local_path,
-                            "group_id": eff_group,
-                            "mode": eff_mode,
-                            "question_no": question_no,
-                        }
-                    return {
-                        "ok": True,
-                        "group_id": eff_group,
-                        "mode": eff_mode,
-                        "question_no": question_no,
-                        "ref": data.get("ref", ""),
-                        "short_ref": data.get("short_ref", ""),
-                        "name": data.get("name", bridge_name),
-                        "content_key": data.get("content_key", ""),
-                        "content_url": data.get("content_url", ""),
-                        "file_path": data.get("file_path", ""),
-                        "local_path": local_path,
-                        "text_chars": data.get("text_chars", len(payload_content)),
-                    }
-        except Exception as exc:
-            return {
-                "ok": False,
-                "error": f"连接 logai bridge 失败: {exc}",
-                "local_path": local_path,
-                "group_id": eff_group,
-                "mode": eff_mode,
-                "question_no": question_no,
-            }
+        if not local_path or not os.path.exists(local_path) or not bridge_name or not file_id:
+            return await self.archive_question(
+                group_id=eff_group,
+                mode=eff_mode,
+                model=model,
+                question=question or user_text,
+                answer=answer,
+                explanation=explanation,
+                raw_text=raw_text,
+            )
+
+        now = dt.datetime.now(_CST)
+        ts_display = now.strftime("%Y-%m-%d %H:%M:%S")
+        block = _format_followup_entry(
+            followup_no=followup_no,
+            kind=kind,
+            timestamp_str=ts_display,
+            model=model,
+            user_text=user_text,
+            question=question,
+            answer=answer,
+            explanation=explanation,
+            raw_text=raw_text,
+        )
+
+        async with self._lock:
+            with open(local_path, "r", encoding="utf-8", errors="replace") as fr:
+                prev_text = fr.read()
+
+            stripped = prev_text.rstrip()
+            if stripped.endswith("---"):
+                body_before_sep = stripped[:-3].rstrip()
+                full_content = f"{body_before_sep}\n\n{block.rstrip()}\n\n---\n"
+            else:
+                full_content = f"{stripped}\n\n{block.rstrip()}\n\n---\n"
+
+            with open(local_path, "w", encoding="utf-8") as fw:
+                fw.write(full_content)
+
+        return await self._push_to_bridge(
+            group_id=eff_group,
+            mode=eff_mode,
+            push_mode="upsert",
+            bridge_name=bridge_name,
+            file_id=file_id,
+            payload_content=full_content,
+            local_path=local_path,
+            question_no=question_no,
+        )

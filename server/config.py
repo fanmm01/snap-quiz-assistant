@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import os
 import re
-from urllib.parse import urlsplit
 from dataclasses import dataclass
 from typing import Dict, Tuple
+from urllib.parse import urlsplit
 
 
 MODEL_META: Dict[str, Tuple[str, str]] = {
@@ -87,7 +87,12 @@ class ServerConfig:
     max_image_bytes: int
     worker_max_turns: int
     worker_idle_sec: int
+    agy_max_turns: int
     codex_max_turns: int
+    tool_policy: str
+    max_tool_calls_per_turn: int
+    session_idle_sec: int
+    max_active_sessions: int
     logai_base_url: str
     logai_bridge_token: str
     default_bridge_group_id: int
@@ -141,6 +146,10 @@ def load_config() -> ServerConfig:
     if bridge_mode not in ("append", "new"):
         bridge_mode = "append"
 
+    tool_policy = os.getenv("SNAPQUIZ_TOOL_POLICY", "sandboxed").strip().lower()
+    if tool_policy not in ("sandboxed", "disabled"):
+        tool_policy = "sandboxed"
+
     return ServerConfig(
         codex_bin=os.getenv("SNAPQUIZ_CODEX_BIN", "/usr/local/bin/codex"),
         codex_user=os.getenv("SNAPQUIZ_CODEX_USER", "snapquiz-codex"),
@@ -157,11 +166,16 @@ def load_config() -> ServerConfig:
         agy_home=os.getenv("SNAPQUIZ_AGY_HOME", "/var/lib/logai-agy").strip(),
         work_subdir=os.getenv("SNAPQUIZ_WORK_SUBDIR", "snapquiz-work").strip() or "snapquiz-work",
         max_concurrency=max(1, int(os.getenv("SNAPQUIZ_MAX_CONCURRENCY", "2"))),
-        timeout_sec=max(30, int(os.getenv("SNAPQUIZ_TIMEOUT_SEC", "120"))),
+        timeout_sec=max(30, int(os.getenv("SNAPQUIZ_TIMEOUT_SEC", "150"))),
         max_image_bytes=max(512 * 1024, int(os.getenv("SNAPQUIZ_MAX_IMAGE_BYTES", str(8 * 1024 * 1024)))),
         worker_max_turns=max(1, int(os.getenv("SNAPQUIZ_WORKER_MAX_TURNS", "6"))),
         worker_idle_sec=max(60, int(os.getenv("SNAPQUIZ_WORKER_IDLE_SEC", "900"))),
+        agy_max_turns=max(1, int(os.getenv("SNAPQUIZ_AGY_MAX_TURNS", "100"))),
         codex_max_turns=max(1, int(os.getenv("SNAPQUIZ_CODEX_MAX_TURNS", "100"))),
+        tool_policy=tool_policy,
+        max_tool_calls_per_turn=max(1, int(os.getenv("SNAPQUIZ_MAX_TOOL_CALLS_PER_TURN", "6"))),
+        session_idle_sec=max(60, int(os.getenv("SNAPQUIZ_SESSION_IDLE_SEC", "900"))),
+        max_active_sessions=max(1, int(os.getenv("SNAPQUIZ_MAX_ACTIVE_SESSIONS", "3"))),
         logai_base_url=os.getenv("SNAPQUIZ_LOGAI_BASE", "http://127.0.0.1:8000").strip().rstrip("/"),
         logai_bridge_token=os.getenv("SNAPQUIZ_LOGAI_BRIDGE_TOKEN", "").strip(),
         default_bridge_group_id=int(os.getenv("SNAPQUIZ_BRIDGE_GROUP_ID", "0")),

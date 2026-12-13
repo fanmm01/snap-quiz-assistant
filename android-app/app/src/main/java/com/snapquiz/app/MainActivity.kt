@@ -17,6 +17,7 @@ import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -48,6 +49,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etServerUrl: EditText
     private lateinit var etApiToken: EditText
     private lateinit var spModel: Spinner
+    private lateinit var cbAllowTools: CheckBox
     private lateinit var tvConnStatus: TextView
     private lateinit var etBridgeGroup: EditText
     private lateinit var rgBridgeMode: RadioGroup
@@ -106,6 +108,7 @@ class MainActivity : AppCompatActivity() {
         etServerUrl = findViewById(R.id.etServerUrl)
         etApiToken = findViewById(R.id.etApiToken)
         spModel = findViewById(R.id.spModel)
+        cbAllowTools = findViewById(R.id.cbAllowTools)
         tvConnStatus = findViewById(R.id.tvConnStatus)
         etBridgeGroup = findViewById(R.id.etBridgeGroup)
         rgBridgeMode = findViewById(R.id.rgBridgeMode)
@@ -124,6 +127,10 @@ class MainActivity : AppCompatActivity() {
         etServerUrl.setText(prefs.serverUrl)
         etApiToken.setText(prefs.apiToken)
         etBridgeGroup.setText(prefs.bridgeGroupId)
+        cbAllowTools.isChecked = prefs.allowTools
+        cbAllowTools.setOnCheckedChangeListener { _, isChecked ->
+            prefs.allowTools = isChecked
+        }
         if (prefs.bridgeMode == "new") {
             rbModeNew.isChecked = true
         } else {
@@ -251,6 +258,7 @@ class MainActivity : AppCompatActivity() {
         prefs.apiToken = etApiToken.text.toString()
         prefs.bridgeGroupId = etBridgeGroup.text.toString().ifBlank { BuildConfig.DEFAULT_BRIDGE_GROUP }
         prefs.bridgeMode = if (rbModeNew.isChecked) "new" else "append"
+        prefs.allowTools = cbAllowTools.isChecked
         val pos = spModel.selectedItemPosition
         currentModels.getOrNull(pos)?.let { prefs.modelId = it.id }
     }

@@ -1,4 +1,4 @@
-"""SnapQuiz aiohttp HTTP + SSE server (agy and Codex, multi-model, logai Bridge, app updates)."""
+"""SnapQuiz aiohttp HTTP + SSE server (agy acp & Codex, multi-turn follow-ups, logai Bridge, app updates)."""
 
 from __future__ import annotations
 
@@ -13,10 +13,10 @@ from typing import Any, Dict, Optional
 
 from aiohttp import web
 
-from quiz_runner import QuizRunner
-from quiz_common import QuizError, detect_image_ext
 from bridge_archiver import BridgeArchiver
 from config import ServerConfig, load_config
+from quiz_common import QuizError, detect_image_ext
+from quiz_runner import QuizRunner
 
 
 logging.basicConfig(
@@ -55,8 +55,10 @@ async def handle_health(request: web.Request) -> web.Response:
         {
             "status": "ok",
             "service": "snap-quiz-server",
+            "version": "1.3.0",
             "default_model": cfg.default_model,
             "allowed_models": list(cfg.allowed_models),
+            "tool_policy": cfg.tool_policy,
             "worker": runner.warm_status(),
             "workers": runner.workers(),
         }
@@ -72,6 +74,7 @@ async def handle_models(request: web.Request) -> web.Response:
         {
             "status": "ok",
             "default_model": cfg.default_model,
+            "tool_policy": cfg.tool_policy,
             "models": [
                 {
                     "id": mid,
@@ -118,6 +121,27 @@ async def handle_warmup(request: web.Request) -> web.Response:
     except Exception as exc:
         logger.warning("warmup failed for model=%s: %s", model, exc)
         return web.json_response({"status": "error", "error": str(exc)}, status=500)
+
+
+async def handle_session_close(request: web.Request) -> web.Response:
+    cfg: ServerConfig = request.app["cfg"]
+    if not _check_auth(request, cfg):
+        return web.json_response({"status": "error", "error": "unauthorized"}, status=401)
+
+    session_id = ""
+    try:
+        body = await request.json()
+        if isinstance(body, dict):
+            session_id = str(body.get("session_id") or "").strip()
+    except Exception:
+        pass
+
+    if not session_id:
+        return web.json_response({"status": "ok", "closed": False})
+
+    runner: QuizRunner = request.app["runner"]
+    closed = await runner.close_session(session_id)
+    return web.json_response({"status": "ok", "closed": closed, "session_id": session_id})
 
 
 async def handle_app_latest(request: web.Request) -> web.Response:
@@ -169,69 +193,122 @@ async def _parse_solve_multipart(
     request: web.Request,
     cfg: ServerConfig,
 ) -> Dict[str, Any]:
-    if not request.content_type.startswith("multipart/"):
+    image_bytes: Optional[bytes] = None
+    model = cfg.default_model
+    extra_prompt = ""
+    session_id = ""
+    followup_text = ""
+    close_session_id = ""
+    allow_tools: Optional[bool] = None
+    bridge_group_id = cfg.default_bridge_group_id
+    bridge_mode = cfg.default_bridge_mode
+    stream = True
+
+    def _apply_field(name: str, val: str) -> None:
+        nonlocal model, extra_prompt, session_id, followup_text, close_session_id
+        nonlocal allow_tools, bridge_group_id, bridge_mode, stream
+        if name == "model":
+            if val.strip():
+                model = val.strip()
+        elif name == "extra_prompt":
+            extra_prompt = val.strip()
+        elif name == "session_id":
+            session_id = val.strip()[:64]
+        elif name == "followup_text":
+            followup_text = val.strip()[:2000]
+        elif name == "close_session_id":
+            close_session_id = val.strip()[:64]
+        elif name == "allow_tools":
+            low = val.strip().lower()
+            if low in ("1", "true", "yes"):
+                allow_tools = True
+            elif low in ("0", "false", "no"):
+                allow_tools = False
+        elif name == "bridge_group_id":
+            v = val.strip()
+            if v.isdigit() and int(v) > 0:
+                bridge_group_id = int(v)
+        elif name == "bridge_mode":
+            low = val.strip().lower()
+            if low in ("append", "new"):
+                bridge_mode = low
+        elif name == "stream":
+            low = val.strip().lower()
+            stream = low not in ("0", "false", "no")
+
+    ctype = request.content_type or ""
+    if ctype.startswith("multipart/"):
+        reader = await request.multipart()
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            name = part.name or ""
+            if name == "image":
+                buf = bytearray()
+                while True:
+                    chunk = await part.read_chunk(65536)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > cfg.max_image_bytes:
+                        raise web.HTTPRequestEntityTooLarge(
+                            max_size=cfg.max_image_bytes,
+                            actual_size=len(buf),
+                            text=json.dumps(
+                                {
+                                    "status": "error",
+                                    "error": f"图片超过上限 ({cfg.max_image_bytes // (1024 * 1024)} MB)",
+                                },
+                                ensure_ascii=False,
+                            ),
+                            content_type="application/json",
+                        )
+                if buf:
+                    image_bytes = bytes(buf)
+            elif name in (
+                "model",
+                "extra_prompt",
+                "session_id",
+                "followup_text",
+                "close_session_id",
+                "allow_tools",
+                "bridge_group_id",
+                "bridge_mode",
+                "stream",
+            ):
+                _apply_field(name, await part.text())
+            else:
+                await part.release()
+    elif ctype == "application/x-www-form-urlencoded":
+        post = await request.post()
+        for k, v in post.items():
+            if isinstance(v, str):
+                _apply_field(k, v)
+    elif ctype == "application/json":
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise web.HTTPBadRequest(
+                text=json.dumps({"status": "error", "error": "invalid json"}, ensure_ascii=False),
+                content_type="application/json",
+            ) from exc
+        if isinstance(body, dict):
+            for k, v in body.items():
+                if v is not None:
+                    _apply_field(str(k), str(v))
+    else:
         raise web.HTTPBadRequest(
             text=json.dumps({"status": "error", "error": "expected multipart/form-data"}, ensure_ascii=False),
             content_type="application/json",
         )
 
-    reader = await request.multipart()
-    image_bytes: Optional[bytes] = None
-    model = cfg.default_model
-    extra_prompt = ""
-    bridge_group_id = cfg.default_bridge_group_id
-    bridge_mode = cfg.default_bridge_mode
-    stream = True
-
-    while True:
-        part = await reader.next()
-        if part is None:
-            break
-        name = part.name or ""
-        if name == "image":
-            buf = bytearray()
-            while True:
-                chunk = await part.read_chunk(65536)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                if len(buf) > cfg.max_image_bytes:
-                    raise web.HTTPRequestEntityTooLarge(
-                        max_size=cfg.max_image_bytes,
-                        actual_size=len(buf),
-                        text=json.dumps(
-                            {
-                                "status": "error",
-                                "error": f"图片超过上限 ({cfg.max_image_bytes // (1024 * 1024)} MB)",
-                            },
-                            ensure_ascii=False,
-                        ),
-                        content_type="application/json",
-                    )
-            image_bytes = bytes(buf)
-        elif name == "model":
-            val = (await part.text()).strip()
-            if val:
-                model = val
-        elif name == "extra_prompt":
-            extra_prompt = (await part.text()).strip()
-        elif name == "bridge_group_id":
-            val = (await part.text()).strip()
-            if val.isdigit() and int(val) > 0:
-                bridge_group_id = int(val)
-        elif name == "bridge_mode":
-            val = (await part.text()).strip().lower()
-            if val in ("append", "new"):
-                bridge_mode = val
-        elif name == "stream":
-            val = (await part.text()).strip().lower()
-            stream = val not in ("0", "false", "no")
-        else:
-            await part.release()
-
-    if not image_bytes:
+    if not image_bytes and not (session_id and followup_text):
         raise web.HTTPBadRequest(
-            text=json.dumps({"status": "error", "error": "缺少 image 文件字段"}, ensure_ascii=False),
+            text=json.dumps(
+                {"status": "error", "error": "缺少 image 文件字段或追问文字内容"},
+                ensure_ascii=False,
+            ),
             content_type="application/json",
         )
 
@@ -248,21 +325,84 @@ async def _parse_solve_multipart(
             content_type="application/json",
         )
 
-    try:
-        detect_image_ext(image_bytes)
-    except QuizError as exc:
-        raise web.HTTPBadRequest(
-            text=json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False),
-            content_type="application/json",
-        ) from exc
+    if image_bytes:
+        try:
+            detect_image_ext(image_bytes)
+        except QuizError as exc:
+            raise web.HTTPBadRequest(
+                text=json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False),
+                content_type="application/json",
+            ) from exc
 
     return {
         "image_bytes": image_bytes,
         "model": model,
         "extra_prompt": extra_prompt,
+        "session_id": session_id,
+        "followup_text": followup_text,
+        "close_session_id": close_session_id,
+        "allow_tools": allow_tools,
         "bridge_group_id": bridge_group_id,
         "bridge_mode": bridge_mode,
         "stream": stream,
+    }
+
+
+async def _archive_result(
+    archiver: BridgeArchiver,
+    runner: QuizRunner,
+    parsed: Dict[str, Any],
+    final_res: Dict[str, Any],
+) -> Dict[str, Any]:
+    is_followup = bool(final_res.get("is_followup"))
+    sid = str(final_res.get("session_id") or "")
+    if is_followup and final_res.get("bridge_ctx"):
+        followup_no = max(1, int(final_res.get("turn_index", 2)) - 1)
+        bridge_info = await archiver.archive_followup(
+            bridge_ctx=final_res["bridge_ctx"],
+            followup_no=followup_no,
+            kind=final_res.get("followup_kind") or "追问",
+            user_text=parsed.get("followup_text") or "",
+            model=final_res["model"],
+            question=final_res["question"],
+            answer=final_res["answer"],
+            explanation=final_res["explanation"],
+            raw_text=final_res["raw_text"],
+        )
+        if sid and bridge_info.get("local_path"):
+            runner.set_session_bridge_ctx(sid, bridge_info)
+        return bridge_info
+
+    bridge_info = await archiver.archive_question(
+        group_id=parsed["bridge_group_id"],
+        mode=parsed["bridge_mode"],
+        model=final_res["model"],
+        question=final_res["question"] or parsed.get("followup_text", ""),
+        answer=final_res["answer"],
+        explanation=final_res["explanation"],
+        raw_text=final_res["raw_text"],
+    )
+    if sid:
+        runner.set_session_bridge_ctx(sid, bridge_info)
+    return bridge_info
+
+
+def _build_result_payload(final_res: Dict[str, Any], bridge_info: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "model": final_res["model"],
+        "question": final_res["question"],
+        "answer": final_res["answer"],
+        "explanation": final_res["explanation"],
+        "raw_text": final_res["raw_text"],
+        "duration_seconds": final_res["duration_seconds"],
+        "warm_hit": final_res.get("warm_hit", False),
+        "worker_turn": final_res.get("worker_turn", 1),
+        "session_id": final_res.get("session_id", ""),
+        "is_followup": bool(final_res.get("is_followup", False)),
+        "turn_index": int(final_res.get("turn_index", 1)),
+        "tool_calls_used": int(final_res.get("tool_calls_used", 0)),
+        "usage": final_res["usage"],
+        "bridge": bridge_info,
     }
 
 
@@ -276,12 +416,13 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
     archiver: BridgeArchiver = request.app["archiver"]
 
     logger.info(
-        "solve start remote=%s model=%s bytes=%d bridge_group=%d mode=%s stream=%s",
+        "solve start remote=%s model=%s bytes=%d followup=%s sid=%s tools=%s stream=%s",
         request.remote,
         parsed["model"],
-        len(parsed["image_bytes"]),
-        parsed["bridge_group_id"],
-        parsed["bridge_mode"],
+        len(parsed["image_bytes"]) if parsed["image_bytes"] else 0,
+        bool(parsed["session_id"]),
+        parsed["session_id"][:8] if parsed["session_id"] else "-",
+        parsed["allow_tools"],
         parsed["stream"],
     )
 
@@ -292,6 +433,10 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
                 image_bytes=parsed["image_bytes"],
                 model=parsed["model"],
                 extra_prompt=parsed["extra_prompt"],
+                session_id=parsed["session_id"],
+                followup_text=parsed["followup_text"],
+                close_session_id=parsed["close_session_id"],
+                allow_tools=parsed["allow_tools"],
             ):
                 if ev["type"] == "result":
                     final_res = ev
@@ -305,39 +450,20 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
         if final_res is None:
             return web.json_response({"status": "error", "error": "未收到模型结果"}, status=502)
 
-        bridge_info = await archiver.archive_question(
-            group_id=parsed["bridge_group_id"],
-            mode=parsed["bridge_mode"],
-            model=final_res["model"],
-            question=final_res["question"],
-            answer=final_res["answer"],
-            explanation=final_res["explanation"],
-            raw_text=final_res["raw_text"],
-        )
+        bridge_info = await _archive_result(archiver, runner, parsed, final_res)
         logger.info(
-            "solve done model=%s dur=%.2fs warm=%s turn=%s bridge_ok=%s ref=%s",
+            "solve done model=%s dur=%.2fs warm=%s turn=%s sid=%s idx=%s tools=%s bridge_ok=%s ref=%s",
             final_res["model"],
             final_res["duration_seconds"],
             final_res.get("warm_hit"),
             final_res.get("worker_turn"),
+            final_res.get("session_id", "")[:8],
+            final_res.get("turn_index"),
+            final_res.get("tool_calls_used", 0),
             bridge_info.get("ok"),
             bridge_info.get("ref", ""),
         )
-        return web.json_response(
-            {
-                "status": "ok",
-                "model": final_res["model"],
-                "question": final_res["question"],
-                "answer": final_res["answer"],
-                "explanation": final_res["explanation"],
-                "raw_text": final_res["raw_text"],
-                "duration_seconds": final_res["duration_seconds"],
-                "warm_hit": final_res.get("warm_hit", False),
-                "worker_turn": final_res.get("worker_turn", 1),
-                "usage": final_res["usage"],
-                "bridge": bridge_info,
-            }
-        )
+        return web.json_response({"status": "ok", **_build_result_payload(final_res, bridge_info)})
 
     resp = web.StreamResponse(
         status=200,
@@ -354,6 +480,10 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
         image_bytes=parsed["image_bytes"],
         model=parsed["model"],
         extra_prompt=parsed["extra_prompt"],
+        session_id=parsed["session_id"],
+        followup_text=parsed["followup_text"],
+        close_session_id=parsed["close_session_id"],
+        allow_tools=parsed["allow_tools"],
     )
     try:
         final_res = None
@@ -372,44 +502,23 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
             await resp.write(
                 _format_sse(
                     "status",
-                    {"stage": "archiving", "message": "正在保存题目至 logai Bridge…"},
+                    {"stage": "archiving", "message": "正在保存记录至 logai Bridge…"},
                 )
             )
-            bridge_info = await archiver.archive_question(
-                group_id=parsed["bridge_group_id"],
-                mode=parsed["bridge_mode"],
-                model=final_res["model"],
-                question=final_res["question"],
-                answer=final_res["answer"],
-                explanation=final_res["explanation"],
-                raw_text=final_res["raw_text"],
-            )
+            bridge_info = await _archive_result(archiver, runner, parsed, final_res)
             logger.info(
-                "solve stream done model=%s dur=%.2fs warm=%s turn=%s bridge_ok=%s ref=%s",
+                "solve stream done model=%s dur=%.2fs warm=%s turn=%s sid=%s idx=%s tools=%s bridge_ok=%s ref=%s",
                 final_res["model"],
                 final_res["duration_seconds"],
                 final_res.get("warm_hit"),
                 final_res.get("worker_turn"),
+                final_res.get("session_id", "")[:8],
+                final_res.get("turn_index"),
+                final_res.get("tool_calls_used", 0),
                 bridge_info.get("ok"),
                 bridge_info.get("ref", ""),
             )
-            await resp.write(
-                _format_sse(
-                    "done",
-                    {
-                        "model": final_res["model"],
-                        "question": final_res["question"],
-                        "answer": final_res["answer"],
-                        "explanation": final_res["explanation"],
-                        "raw_text": final_res["raw_text"],
-                        "duration_seconds": final_res["duration_seconds"],
-                        "warm_hit": final_res.get("warm_hit", False),
-                        "worker_turn": final_res.get("worker_turn", 1),
-                        "usage": final_res["usage"],
-                        "bridge": bridge_info,
-                    },
-                )
-            )
+            await resp.write(_format_sse("done", _build_result_payload(final_res, bridge_info)))
     except (ConnectionResetError, asyncio.CancelledError):
         logger.info("client disconnected during solve; cancelling model turn")
     except QuizError as exc:
@@ -458,6 +567,7 @@ def create_app(cfg: Optional[ServerConfig] = None) -> web.Application:
     app.router.add_get("/api/models", handle_models)
     app.router.add_post("/api/warmup", handle_warmup)
     app.router.add_post("/api/solve", handle_solve)
+    app.router.add_post("/api/session/close", handle_session_close)
     app.router.add_get("/api/app/latest", handle_app_latest)
     app.router.add_get("/api/app/download/{filename}", handle_app_download)
     return app
@@ -466,12 +576,14 @@ def create_app(cfg: Optional[ServerConfig] = None) -> web.Application:
 def main() -> None:
     cfg = load_config()
     logger.info(
-        "Starting SnapQuiz server on %s:%d | default_model=%s | models=%d | warm_max_turns=%d | bridge_group=%d (%s)",
+        "Starting SnapQuiz v1.3.0 server on %s:%d | default_model=%s | models=%d | agy_max_turns=%d | codex_max_turns=%d | tool_policy=%s | bridge_group=%d (%s)",
         cfg.bind_host,
         cfg.bind_port,
         cfg.default_model,
         len(cfg.allowed_models),
-        cfg.worker_max_turns,
+        cfg.agy_max_turns,
+        cfg.codex_max_turns,
+        cfg.tool_policy,
         cfg.default_bridge_group_id,
         cfg.default_bridge_mode,
     )
