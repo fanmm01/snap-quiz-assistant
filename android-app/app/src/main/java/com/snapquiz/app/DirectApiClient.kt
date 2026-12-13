@@ -29,15 +29,11 @@ class DirectApiClient {
         val imagesBase64: List<String> = emptyList()
     )
 
-    private val activeConnection = AtomicReference<HttpURLConnection?>(null)
+    private val legacyHandle = AtomicReference<RequestHandle?>(null)
     private val sessions = ConcurrentHashMap<String, MutableList<DirectTurn>>()
 
     fun cancelCurrent() {
-        val conn = activeConnection.getAndSet(null)
-        try {
-            conn?.disconnect()
-        } catch (_: Throwable) {
-        }
+        legacyHandle.getAndSet(null)?.cancel()
     }
 
     fun closeSession(sessionId: String?) {
@@ -234,9 +230,17 @@ class DirectApiClient {
         autoClick: Boolean,
         screenWidth: Int,
         screenHeight: Int,
+        continueOnTimeout: Boolean = false,
+        hardTimeoutMs: Int = 900_000,
+        handle: RequestHandle? = null,
         listener: SolveStreamListener
     ) {
-        cancelCurrent()
+        val reqHandle = handle ?: RequestHandle().also {
+            legacyHandle.getAndSet(it)?.cancel()
+        }
+        if (reqHandle.isCancelled) return
+        val readTimeoutMs = if (continueOnTimeout) hardTimeoutMs.coerceAtLeast(180_000) else 180_000
+
         if (!closeSessionId.isNullOrBlank() && closeSessionId != sessionId) {
             sessions.remove(closeSessionId)
         }
@@ -263,11 +267,12 @@ class DirectApiClient {
 
         try {
             val rawText = when (profile.type) {
-                ProviderType.OPENAI_COMPAT -> callOpenAiCompatible(profile, modelId, conversation, listener)
-                ProviderType.GEMINI_NATIVE -> callGeminiNative(profile, modelId, conversation, listener)
-                ProviderType.ANTHROPIC_NATIVE -> callAnthropicNative(profile, modelId, conversation, listener)
+                ProviderType.OPENAI_COMPAT -> callOpenAiCompatible(profile, modelId, conversation, readTimeoutMs, reqHandle, listener)
+                ProviderType.GEMINI_NATIVE -> callGeminiNative(profile, modelId, conversation, readTimeoutMs, reqHandle, listener)
+                ProviderType.ANTHROPIC_NATIVE -> callAnthropicNative(profile, modelId, conversation, readTimeoutMs, reqHandle, listener)
                 ProviderType.SNAPQUIZ_SERVER -> throw IllegalStateException("Use ApiClient for SnapQuiz server")
             }
+            if (reqHandle.isCancelled) return
 
             val trimmed = rawText.trim()
             if (trimmed.isEmpty()) {
@@ -313,7 +318,7 @@ class DirectApiClient {
                 )
             )
         } catch (e: Throwable) {
-            if (activeConnection.get() == null) {
+            if (reqHandle.isCancelled) {
                 return
             }
             listener.onError("自定义 API 请求失败: ${e.message ?: e.javaClass.simpleName}")
@@ -324,6 +329,8 @@ class DirectApiClient {
         profile: ProviderProfile,
         modelId: String,
         turns: List<DirectTurn>,
+        readTimeoutMs: Int,
+        handle: RequestHandle,
         listener: SolveStreamListener
     ): String {
         val base = profile.baseUrl.trim().trimEnd('/')
@@ -365,13 +372,14 @@ class DirectApiClient {
                 doInput = true
                 useCaches = false
                 connectTimeout = 15000
-                readTimeout = 180000
+                readTimeout = readTimeoutMs
                 setFixedLengthStreamingMode(reqBody.size)
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Accept", "text/event-stream, application/json")
                 setRequestProperty("Authorization", "Bearer ${profile.apiKey}")
             }
-            activeConnection.set(conn)
+            handle.attach(conn)
+            if (handle.isCancelled) return ""
             conn.outputStream.use { it.write(reqBody); it.flush() }
 
             val code = conn.responseCode
@@ -417,7 +425,7 @@ class DirectApiClient {
             }
             return sb.toString()
         } finally {
-            activeConnection.compareAndSet(conn, null)
+            handle.detach(conn)
             try { conn?.disconnect() } catch (_: Throwable) {}
         }
     }
@@ -426,6 +434,8 @@ class DirectApiClient {
         profile: ProviderProfile,
         modelId: String,
         turns: List<DirectTurn>,
+        readTimeoutMs: Int,
+        handle: RequestHandle,
         listener: SolveStreamListener
     ): String {
         val base = profile.baseUrl.trim().trimEnd('/')
@@ -462,13 +472,14 @@ class DirectApiClient {
                 doInput = true
                 useCaches = false
                 connectTimeout = 15000
-                readTimeout = 180000
+                readTimeout = readTimeoutMs
                 setFixedLengthStreamingMode(reqBody.size)
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Accept", "text/event-stream")
                 setRequestProperty("x-goog-api-key", profile.apiKey)
             }
-            activeConnection.set(conn)
+            handle.attach(conn)
+            if (handle.isCancelled) return ""
             conn.outputStream.use { it.write(reqBody); it.flush() }
 
             val code = conn.responseCode
@@ -505,7 +516,7 @@ class DirectApiClient {
             }
             return sb.toString()
         } finally {
-            activeConnection.compareAndSet(conn, null)
+            handle.detach(conn)
             try { conn?.disconnect() } catch (_: Throwable) {}
         }
     }
@@ -514,6 +525,8 @@ class DirectApiClient {
         profile: ProviderProfile,
         modelId: String,
         turns: List<DirectTurn>,
+        readTimeoutMs: Int,
+        handle: RequestHandle,
         listener: SolveStreamListener
     ): String {
         val base = profile.baseUrl.trim().trimEnd('/')
@@ -555,14 +568,15 @@ class DirectApiClient {
                 doInput = true
                 useCaches = false
                 connectTimeout = 15000
-                readTimeout = 180000
+                readTimeout = readTimeoutMs
                 setFixedLengthStreamingMode(reqBody.size)
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Accept", "text/event-stream")
                 setRequestProperty("x-api-key", profile.apiKey)
                 setRequestProperty("anthropic-version", "2023-06-01")
             }
-            activeConnection.set(conn)
+            handle.attach(conn)
+            if (handle.isCancelled) return ""
             conn.outputStream.use { it.write(reqBody); it.flush() }
 
             val code = conn.responseCode
@@ -598,7 +612,7 @@ class DirectApiClient {
             }
             return sb.toString()
         } finally {
-            activeConnection.compareAndSet(conn, null)
+            handle.detach(conn)
             try { conn?.disconnect() } catch (_: Throwable) {}
         }
     }

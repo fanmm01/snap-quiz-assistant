@@ -70,6 +70,11 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_ALLOW_TOOLS, true)
         set(value) = sp.edit().putBoolean(KEY_ALLOW_TOOLS, value).apply()
 
+    // v1.5.4: Allow timed-out solve requests to continue running in background until completion
+    var allowBgContinueOnTimeout: Boolean
+        get() = sp.getBoolean(KEY_ALLOW_BG_CONTINUE_ON_TIMEOUT, true)
+        set(value) = sp.edit().putBoolean(KEY_ALLOW_BG_CONTINUE_ON_TIMEOUT, value).apply()
+
     var showQuickDock: Boolean
         get() = sp.getBoolean(KEY_SHOW_QUICK_DOCK, true)
         set(value) = sp.edit().putBoolean(KEY_SHOW_QUICK_DOCK, value).apply()
@@ -433,6 +438,7 @@ class Prefs(context: Context) {
         private const val KEY_BRIDGE_GROUP = "bridge_group_id"
         private const val KEY_BRIDGE_MODE = "bridge_mode"
         private const val KEY_ALLOW_TOOLS = "allow_tools"
+        private const val KEY_ALLOW_BG_CONTINUE_ON_TIMEOUT = "allow_bg_continue_on_timeout"
         private const val KEY_SHOW_QUICK_DOCK = "show_quick_dock"
         private const val KEY_DOCK_SHOW_NEXT = "dock_show_next"
         private const val KEY_DOCK_SHOW_CROP = "dock_show_crop"

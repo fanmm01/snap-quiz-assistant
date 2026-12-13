@@ -220,6 +220,25 @@
                 android:textSize="11.5sp" />
 
             <CheckBox
+                android:id="@+id/cbAllowBgContinueOnTimeout"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:buttonTint="#38BDF8"
+                android:checked="true"
+                android:text="允许答题超时的题目在后台继续运行"
+                android:textColor="#E2E8F0"
+                android:textSize="13sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="32dp"
+                android:text="开启后即使超过 150s 超时阈值，模型仍会在后台继续完成并写入完整历史（含 Bridge）；若未点击「重试」或切新题，出结果后自动显示在当前界面"
+                android:textColor="#94A3B8"
+                android:textSize="11.5sp" />
+
+            <CheckBox
                 android:id="@+id/cbShowQuickDock"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"

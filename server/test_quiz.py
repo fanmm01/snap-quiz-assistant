@@ -346,6 +346,9 @@ for line in sys.stdin:
                 },
             })
             body = "【题目】搜索题\n【答案】2024年10月\n【解析】通过联网搜索确认"
+        elif "TRIGGER_SLOW" in text:
+            time.sleep(0.9)
+            body = "【题目】慢速深度推理题\n【答案】D\n【解析】后台续跑成功完成"
         elif "TRIGGER_AUTO_CLICK" in text:
             body = (
                 "【题目】自动点击模拟题\n"
@@ -525,6 +528,7 @@ class DualEngineV13Test(IsolatedAsyncioTestCase):
         extra_prompt: str = "",
         allow_tools: str | None = None,
         auto_click: str | None = None,
+        continue_on_timeout: str | None = None,
     ):
         data = FormData()
         if images is not None:
@@ -546,6 +550,8 @@ class DualEngineV13Test(IsolatedAsyncioTestCase):
             data.add_field("allow_tools", allow_tools)
         if auto_click is not None:
             data.add_field("auto_click", auto_click)
+        if continue_on_timeout is not None:
+            data.add_field("continue_on_timeout", continue_on_timeout)
         return await self.client.post("/api/solve", data=data)
 
     async def test_codex_sandboxed_tools_web_search_and_followup(self):
@@ -795,3 +801,81 @@ class DualEngineV13Test(IsolatedAsyncioTestCase):
         self.assertEqual(ac["options"][0]["page"], 1)
         self.assertEqual(ac["options"][1]["page"], 18)
         self.assertEqual(ac["next_button"]["page"], 0)
+
+    async def test_timeout_background_continue_disconnect_poll_and_overflow(self):
+        orig_app_cfg = self.client.app["cfg"]
+        orig_agy_cfg = self.runner.agy.cfg
+        orig_runner_cfg = self.runner.cfg
+        fast_cfg = replace(orig_app_cfg, timeout_sec=0.35, bg_hard_timeout_sec=10, max_bg_overflow_per_engine=1)
+        self.client.app["cfg"] = fast_cfg
+        self.runner.cfg = fast_cfg
+        self.runner.agy.cfg = fast_cfg
+
+        async def read_sse_events(resp, stop_after_event: str | None = None):
+            events = []
+            cur_ev = ""
+            async for raw_line in resp.content:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or line.startswith(":"):
+                    continue
+                if line.startswith("event:"):
+                    cur_ev = line[6:].strip()
+                elif line.startswith("data:"):
+                    payload = json.loads(line[5:].strip())
+                    events.append((cur_ev, payload))
+                    if stop_after_event and cur_ev == stop_after_event:
+                        break
+            return events
+
+        try:
+            # 1. Toggle OFF (continue_on_timeout=0): hard timeout at 0.35s returns SSE error
+            resp_off = await self.solve(model=AGY_MODEL, stream=True, extra_prompt="TRIGGER_SLOW", continue_on_timeout="0")
+            evs_off = await read_sse_events(resp_off)
+            names_off = [e[0] for e in evs_off]
+            self.assertIn("error", names_off)
+            self.assertNotIn("done", names_off)
+
+            # 2. Toggle ON (continue_on_timeout=1), user stays without retry -> task -> soft_timeout -> done + Bridge archive
+            pushes_before = len(self.bridge_pushes)
+            resp_stay = await self.solve(model=AGY_MODEL, stream=True, extra_prompt="TRIGGER_SLOW", continue_on_timeout="1")
+            evs_stay = await read_sse_events(resp_stay)
+            names_stay = [e[0] for e in evs_stay]
+            self.assertIn("task", names_stay)
+            self.assertIn("soft_timeout", names_stay)
+            self.assertIn("done", names_stay)
+            done_payload = next(p for n, p in evs_stay if n == "done")
+            self.assertEqual(done_payload["answer"], "D")
+            self.assertEqual(len(self.bridge_pushes), pushes_before + 1)
+
+            # 3. Toggle ON, client disconnects right after soft_timeout (user clicked Retry / Next on SAME engine!)
+            pushes_before = len(self.bridge_pushes)
+            resp_detach = await self.solve(model=AGY_MODEL, stream=True, extra_prompt="TRIGGER_SLOW", continue_on_timeout="1")
+            evs_partial = await read_sse_events(resp_detach, stop_after_event="soft_timeout")
+            task_id = next(p["task_id"] for n, p in evs_partial if n == "task")
+            self.assertIn("soft_timeout", [e[0] for e in evs_partial])
+            resp_detach.close()  # simulate client disconnect / detach!
+
+            # Immediately run a fast retry/next question on the SAME agy engine -> overflow worker handles it without blocking!
+            r_fast = await (await self.solve(model=AGY_MODEL, stream=False)).json()
+            self.assertEqual(r_fast["status"], "ok")
+            self.assertEqual(r_fast["answer"], "T1")
+
+            # Poll GET /api/solve/task/{task_id} until background slow task finishes
+            final_snap = None
+            for _ in range(30):
+                poll = await self.client.get(f"/api/solve/task/{task_id}")
+                self.assertEqual(poll.status, 200)
+                snap = await poll.json()
+                if snap["status"] == "done":
+                    final_snap = snap
+                    break
+                await asyncio.sleep(0.1)
+            self.assertIsNotNone(final_snap, "Detached background task did not complete!")
+            assert final_snap is not None
+            self.assertEqual(final_snap["result"]["answer"], "D")
+            # Both foreground fast retry AND detached slow task archived to Bridge!
+            self.assertEqual(len(self.bridge_pushes), pushes_before + 2)
+        finally:
+            self.client.app["cfg"] = orig_app_cfg
+            self.runner.cfg = orig_runner_cfg
+            self.runner.agy.cfg = orig_agy_cfg

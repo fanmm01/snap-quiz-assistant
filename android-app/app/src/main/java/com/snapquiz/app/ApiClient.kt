@@ -8,7 +8,39 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+
+class RequestHandle {
+    private val cancelled = AtomicBoolean(false)
+    private val currentConn = AtomicReference<HttpURLConnection?>(null)
+
+    val isCancelled: Boolean
+        get() = cancelled.get()
+
+    fun attach(conn: HttpURLConnection?) {
+        currentConn.set(conn)
+        if (cancelled.get() && conn != null) {
+            try {
+                conn.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun detach(conn: HttpURLConnection?) {
+        currentConn.compareAndSet(conn, null)
+    }
+
+    fun cancel() {
+        cancelled.set(true)
+        val conn = currentConn.getAndSet(null)
+        try {
+            conn?.disconnect()
+        } catch (_: Throwable) {
+        }
+    }
+}
 
 data class BridgeInfo(
     val ok: Boolean,
@@ -45,6 +77,8 @@ data class ModelsTestResult(
 )
 
 interface SolveStreamListener {
+    fun onTaskStarted(taskId: String, softTimeoutSec: Int) {}
+    fun onSoftTimeout(taskId: String?, elapsedSec: Int, message: String) {}
     fun onStatus(stage: String, message: String)
     fun onDelta(deltaText: String)
     fun onDone(result: SolveResult)
@@ -52,14 +86,10 @@ interface SolveStreamListener {
 }
 
 class ApiClient {
-    private val activeConnection = AtomicReference<HttpURLConnection?>(null)
+    private val legacyHandle = AtomicReference<RequestHandle?>(null)
 
     fun cancelCurrent() {
-        val conn = activeConnection.getAndSet(null)
-        try {
-            conn?.disconnect()
-        } catch (_: Throwable) {
-        }
+        legacyHandle.getAndSet(null)?.cancel()
     }
 
     fun testConnection(serverUrl: String, token: String): ModelsTestResult {
@@ -198,9 +228,14 @@ class ApiClient {
         autoClick: Boolean = false,
         screenWidth: Int = 0,
         screenHeight: Int = 0,
+        continueOnTimeout: Boolean = false,
+        handle: RequestHandle? = null,
         listener: SolveStreamListener
     ) {
-        cancelCurrent()
+        val reqHandle = handle ?: RequestHandle().also {
+            legacyHandle.getAndSet(it)?.cancel()
+        }
+        if (reqHandle.isCancelled) return
 
         val pages = when {
             jpegPages.isNotEmpty() -> jpegPages
@@ -216,6 +251,9 @@ class ApiClient {
         fields["bridge_mode"] = bridgeMode
         fields["stream"] = "1"
         fields["allow_tools"] = if (allowTools) "1" else "0"
+        if (continueOnTimeout) {
+            fields["continue_on_timeout"] = "1"
+        }
         if (autoClick) {
             fields["auto_click"] = "1"
             if (screenWidth > 0) fields["screen_width"] = screenWidth.toString()
@@ -239,6 +277,13 @@ class ApiClient {
             files = pages
         )
 
+        val startedMs = System.currentTimeMillis()
+        var serverTaskId: String? = null
+        var softTimeoutSec = 150
+        var softTimeoutNotified = false
+        var receivedDone = false
+        var terminalErrorSent = false
+
         var conn: HttpURLConnection? = null
         try {
             conn = (URL("$base/api/solve").openConnection() as HttpURLConnection).apply {
@@ -247,7 +292,8 @@ class ApiClient {
                 doInput = true
                 useCaches = false
                 connectTimeout = 15000
-                readTimeout = 180000
+                // Server emits SSE keepalive comments every 15s when continueOnTimeout=true
+                readTimeout = if (continueOnTimeout) 50000 else 180000
                 setFixedLengthStreamingMode(payload.size)
                 setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
                 setRequestProperty("Accept", "text/event-stream")
@@ -255,7 +301,8 @@ class ApiClient {
                     setRequestProperty("Authorization", "Bearer $token")
                 }
             }
-            activeConnection.set(conn)
+            reqHandle.attach(conn)
+            if (reqHandle.isCancelled) return
 
             val totalKb = pages.sumOf { it.size } / 1024
             val uploadMsg = when {
@@ -284,14 +331,14 @@ class ApiClient {
                 } catch (_: Throwable) {
                     errBody
                 }.ifBlank { "HTTP $code" }
+                terminalErrorSent = true
                 listener.onError("服务端返回错误 ($code): $errMsg")
                 return
             }
 
             var currentEvent = ""
-            var receivedDone = false
             BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { reader ->
-                while (true) {
+                while (!reqHandle.isCancelled) {
                     val line = reader.readLine() ?: break
                     when {
                         line.startsWith("event:") -> {
@@ -302,6 +349,27 @@ class ApiClient {
                             if (dataStr.isEmpty()) continue
                             val obj = JSONObject(dataStr)
                             when (currentEvent) {
+                                "task" -> {
+                                    val tid = obj.optString("task_id", "").trim()
+                                    if (tid.isNotEmpty()) {
+                                        serverTaskId = tid
+                                        softTimeoutSec = obj.optDouble("soft_timeout_sec", 150.0).toInt().coerceAtLeast(1)
+                                        listener.onTaskStarted(tid, softTimeoutSec)
+                                    }
+                                }
+                                "soft_timeout" -> {
+                                    val tid = obj.optString("task_id", "").trim().ifEmpty { serverTaskId }
+                                    if (!tid.isNullOrEmpty()) serverTaskId = tid
+                                    if (!softTimeoutNotified) {
+                                        softTimeoutNotified = true
+                                        val elapsed = obj.optDouble("elapsed_seconds", softTimeoutSec.toDouble()).toInt()
+                                        val msg = obj.optString(
+                                            "message",
+                                            "答题已超过 ${softTimeoutSec}s，仍在后台继续运行（完成后自动写入历史；未点击重试将自动显示）"
+                                        )
+                                        listener.onSoftTimeout(serverTaskId, elapsed, msg)
+                                    }
+                                }
                                 "status" -> {
                                     listener.onStatus(
                                         obj.optString("stage", ""),
@@ -316,40 +384,11 @@ class ApiClient {
                                 }
                                 "done" -> {
                                     receivedDone = true
-                                    val bObj = obj.optJSONObject("bridge")
-                                    val bridgeInfo = bObj?.let {
-                                        BridgeInfo(
-                                            ok = it.optBoolean("ok", false),
-                                            ref = it.optString("ref", ""),
-                                            shortRef = it.optString("short_ref", ""),
-                                            name = it.optString("name", ""),
-                                            contentUrl = it.optString("content_url", ""),
-                                            questionNo = it.optInt("question_no", 0),
-                                            error = it.optString("error", "")
-                                        )
-                                    }
-                                    val acObj = if (obj.isNull("auto_click")) null else obj.optJSONObject("auto_click")
-                                    listener.onDone(
-                                        SolveResult(
-                                            model = obj.optString("model", model),
-                                            question = obj.optString("question", ""),
-                                            answer = obj.optString("answer", ""),
-                                            explanation = obj.optString("explanation", ""),
-                                            rawText = obj.optString("raw_text", ""),
-                                            durationSeconds = obj.optDouble("duration_seconds", 0.0),
-                                            warmHit = obj.optBoolean("warm_hit", false),
-                                            workerTurn = obj.optInt("worker_turn", 1),
-                                            sessionId = obj.optString("session_id", sessionId.orEmpty()),
-                                            isFollowup = obj.optBoolean("is_followup", !sessionId.isNullOrBlank()),
-                                            turnIndex = obj.optInt("turn_index", 1),
-                                            toolCallsUsed = obj.optInt("tool_calls_used", 0),
-                                            autoClick = QuizResponseParser.parseAutoClickJson(acObj),
-                                            bridge = bridgeInfo
-                                        )
-                                    )
+                                    listener.onDone(parseSolveResultJson(obj, model, sessionId))
                                     return
                                 }
                                 "error" -> {
+                                    terminalErrorSent = true
                                     listener.onError(obj.optString("error", "未知解题错误"))
                                     return
                                 }
@@ -358,21 +397,191 @@ class ApiClient {
                     }
                 }
             }
-
-            if (!receivedDone) {
-                listener.onError("连接提前中断，未收到完整解答")
-            }
         } catch (e: Throwable) {
-            if (activeConnection.get() == null) {
+            if (reqHandle.isCancelled) {
                 return
             }
-            listener.onError("网络请求异常: ${e.message ?: e.javaClass.simpleName}")
+            // If server already spawned a background-managed task, seamlessly recover via polling!
+            if (!continueOnTimeout || serverTaskId.isNullOrBlank()) {
+                terminalErrorSent = true
+                listener.onError("网络请求异常: ${e.message ?: e.javaClass.simpleName}")
+                return
+            }
         } finally {
-            activeConnection.compareAndSet(conn, null)
+            reqHandle.detach(conn)
             try {
                 conn?.disconnect()
             } catch (_: Throwable) {
             }
+        }
+
+        if (reqHandle.isCancelled || receivedDone || terminalErrorSent) {
+            return
+        }
+
+        val tid = serverTaskId
+        if (continueOnTimeout && !tid.isNullOrBlank()) {
+            pollTaskUntilDone(
+                base = base,
+                token = token,
+                taskId = tid,
+                fallbackModel = model,
+                fallbackSessionId = sessionId,
+                softTimeoutSec = softTimeoutSec,
+                initialSoftNotified = softTimeoutNotified,
+                startedMs = startedMs,
+                handle = reqHandle,
+                listener = listener
+            )
+            return
+        }
+
+        listener.onError("连接提前中断，未收到完整解答")
+    }
+
+    private fun parseSolveResultJson(
+        obj: JSONObject,
+        fallbackModel: String,
+        fallbackSessionId: String?
+    ): SolveResult {
+        val bObj = obj.optJSONObject("bridge")
+        val bridgeInfo = bObj?.let {
+            BridgeInfo(
+                ok = it.optBoolean("ok", false),
+                ref = it.optString("ref", ""),
+                shortRef = it.optString("short_ref", ""),
+                name = it.optString("name", ""),
+                contentUrl = it.optString("content_url", ""),
+                questionNo = it.optInt("question_no", 0),
+                error = it.optString("error", "")
+            )
+        }
+        val acObj = if (obj.isNull("auto_click")) null else obj.optJSONObject("auto_click")
+        return SolveResult(
+            model = obj.optString("model", fallbackModel),
+            question = obj.optString("question", ""),
+            answer = obj.optString("answer", ""),
+            explanation = obj.optString("explanation", ""),
+            rawText = obj.optString("raw_text", ""),
+            durationSeconds = obj.optDouble("duration_seconds", 0.0),
+            warmHit = obj.optBoolean("warm_hit", false),
+            workerTurn = obj.optInt("worker_turn", 1),
+            sessionId = obj.optString("session_id", fallbackSessionId.orEmpty()),
+            isFollowup = obj.optBoolean("is_followup", !fallbackSessionId.isNullOrBlank()),
+            turnIndex = obj.optInt("turn_index", 1),
+            toolCallsUsed = obj.optInt("tool_calls_used", 0),
+            autoClick = QuizResponseParser.parseAutoClickJson(acObj),
+            bridge = bridgeInfo
+        )
+    }
+
+    private fun pollTaskUntilDone(
+        base: String,
+        token: String,
+        taskId: String,
+        fallbackModel: String,
+        fallbackSessionId: String?,
+        softTimeoutSec: Int,
+        initialSoftNotified: Boolean,
+        startedMs: Long,
+        handle: RequestHandle,
+        listener: SolveStreamListener
+    ) {
+        var softNotified = initialSoftNotified
+        var consecutiveErrors = 0
+        val hardDeadlineMs = startedMs + 960_000L
+
+        while (!handle.isCancelled && System.currentTimeMillis() < hardDeadlineMs) {
+            var pollConn: HttpURLConnection? = null
+            try {
+                pollConn = (URL("$base/api/solve/task/$taskId").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8000
+                    readTimeout = 12000
+                    useCaches = false
+                    if (token.isNotBlank()) {
+                        setRequestProperty("Authorization", "Bearer $token")
+                    }
+                }
+                handle.attach(pollConn)
+                if (handle.isCancelled) return
+
+                val code = pollConn.responseCode
+                val body = (if (code in 200..299) pollConn.inputStream else pollConn.errorStream)
+                    ?.bufferedReader(StandardCharsets.UTF_8)
+                    ?.use { it.readText() }
+                    .orEmpty()
+
+                if (code == 404) {
+                    listener.onError("后台任务已过期或不存在")
+                    return
+                }
+                if (code !in 200..299) {
+                    consecutiveErrors += 1
+                    if (consecutiveErrors >= 15) {
+                        listener.onError("轮询后台任务失败 (HTTP $code)")
+                        return
+                    }
+                } else {
+                    consecutiveErrors = 0
+                    val obj = JSONObject(body)
+                    when (obj.optString("status", "")) {
+                        "done" -> {
+                            val resObj = obj.optJSONObject("result")
+                            if (resObj != null) {
+                                listener.onDone(parseSolveResultJson(resObj, fallbackModel, fallbackSessionId))
+                            } else {
+                                listener.onError("后台任务完成但缺少结果字段")
+                            }
+                            return
+                        }
+                        "error" -> {
+                            listener.onError(obj.optString("error", "后台解题失败"))
+                            return
+                        }
+                        "running" -> {
+                            val elapsed = obj.optDouble(
+                                "elapsed_seconds",
+                                (System.currentTimeMillis() - startedMs) / 1000.0
+                            ).toInt()
+                            if (!softNotified && elapsed >= softTimeoutSec) {
+                                softNotified = true
+                                listener.onSoftTimeout(
+                                    taskId,
+                                    elapsed,
+                                    "答题已超过 ${softTimeoutSec}s，仍在后台继续运行（完成后自动写入历史；未点击重试将自动显示）"
+                                )
+                            }
+                            val stage = obj.optString("last_stage", "thinking")
+                            val msg = obj.optString("last_message", "后台继续解答中…")
+                            listener.onStatus(stage, msg)
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                if (handle.isCancelled) return
+                consecutiveErrors += 1
+                if (consecutiveErrors >= 20) {
+                    listener.onError("后台轮询连接多次失败，请检查网络")
+                    return
+                }
+            } finally {
+                handle.detach(pollConn)
+                try {
+                    pollConn?.disconnect()
+                } catch (_: Throwable) {
+                }
+            }
+
+            try {
+                Thread.sleep(3500L)
+            } catch (_: InterruptedException) {
+                return
+            }
+        }
+
+        if (!handle.isCancelled) {
+            listener.onError("后台续跑超过安全时限（16 分钟），已自动结束")
         }
     }
 

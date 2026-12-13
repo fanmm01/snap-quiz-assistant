@@ -289,6 +289,7 @@ class CodexQuizRunner:
         work_dir: Optional[str] = None,
         allow_tools: bool = True,
         keep_session_open: bool = True,
+        turn_timeout_sec: Optional[float] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         raw_images: List[bytes] = list(images) if images is not None else ([image_bytes] if image_bytes else [])
         image_items: List[Dict[str, Any]] = []
@@ -311,8 +312,9 @@ class CodexQuizRunner:
             success = False
             session_expired = False
 
+            effective_timeout = float(turn_timeout_sec) if (turn_timeout_sec and turn_timeout_sec > 0) else float(self.cfg.timeout_sec)
             try:
-                async with asyncio.timeout(self.cfg.timeout_sec):
+                async with asyncio.timeout(effective_timeout):
                     if native_session_id is not None:
                         if not self.warm_status()["warm"] or native_session_id not in self.open_threads:
                             raise SessionExpiredError("原有 Codex 会话已过期，正在无感续接上下文…")

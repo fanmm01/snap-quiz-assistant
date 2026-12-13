@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import sys
+import time
 from typing import Any, Dict, List, Optional
 
 from aiohttp import web
@@ -17,6 +18,7 @@ from bridge_archiver import BridgeArchiver
 from config import ServerConfig, load_config
 from quiz_common import QuizError, detect_image_ext
 from quiz_runner import QuizRunner
+from solve_tasks import SolveTaskManager
 
 
 logging.basicConfig(
@@ -51,15 +53,19 @@ def _format_sse(event: str, payload: Dict[str, Any]) -> bytes:
 async def handle_health(request: web.Request) -> web.Response:
     cfg: ServerConfig = request.app["cfg"]
     runner: QuizRunner = request.app["runner"]
+    task_mgr: SolveTaskManager = request.app["tasks"]
     return web.json_response(
         {
             "status": "ok",
             "service": "snap-quiz-server",
-            "version": "1.5.2",
+            "version": "1.5.4",
             "default_model": cfg.default_model,
             "allowed_models": list(cfg.allowed_models),
             "tool_policy": cfg.tool_policy,
             "max_images_per_turn": cfg.max_images_per_turn,
+            "soft_timeout_sec": cfg.timeout_sec,
+            "bg_hard_timeout_sec": cfg.bg_hard_timeout_sec,
+            "active_bg_tasks": task_mgr.active_count(),
             "worker": runner.warm_status(),
             "workers": runner.workers(),
         }
@@ -208,10 +214,11 @@ async def _parse_solve_multipart(
     bridge_group_id = cfg.default_bridge_group_id
     bridge_mode = cfg.default_bridge_mode
     stream = True
+    continue_on_timeout = False
 
     def _apply_field(name: str, val: str) -> None:
         nonlocal model, extra_prompt, session_id, followup_text, close_session_id
-        nonlocal allow_tools, auto_click, screen_width, screen_height, bridge_group_id, bridge_mode, stream
+        nonlocal allow_tools, auto_click, screen_width, screen_height, bridge_group_id, bridge_mode, stream, continue_on_timeout
         if name == "model":
             if val.strip():
                 model = val.strip()
@@ -250,6 +257,8 @@ async def _parse_solve_multipart(
         elif name == "stream":
             low = val.strip().lower()
             stream = low not in ("0", "false", "no")
+        elif name == "continue_on_timeout":
+            continue_on_timeout = val.strip().lower() in ("1", "true", "yes")
 
     ctype = request.content_type or ""
     if ctype.startswith("multipart/"):
@@ -320,6 +329,7 @@ async def _parse_solve_multipart(
                 "bridge_group_id",
                 "bridge_mode",
                 "stream",
+                "continue_on_timeout",
             ):
                 _apply_field(name, await part.text())
             else:
@@ -393,6 +403,7 @@ async def _parse_solve_multipart(
         "bridge_group_id": bridge_group_id,
         "bridge_mode": bridge_mode,
         "stream": stream,
+        "continue_on_timeout": continue_on_timeout,
     }
 
 
@@ -531,6 +542,91 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
     )
     await resp.prepare(request)
 
+    if parsed["continue_on_timeout"]:
+        task_mgr: SolveTaskManager = request.app["tasks"]
+        soft_sec = float(cfg.timeout_sec)
+        hard_sec = float(max(cfg.timeout_sec, cfg.bg_hard_timeout_sec))
+        task = task_mgr.start_task(
+            parsed=parsed,
+            runner=runner,
+            archiver=archiver,
+            archive_fn=_archive_result,
+            build_payload_fn=_build_result_payload,
+            soft_timeout_sec=soft_sec,
+            hard_timeout_sec=hard_sec,
+        )
+        q = task_mgr.subscribe(task)
+        soft_sent = False
+        heartbeat_sec = min(15.0, max(0.2, soft_sec))
+        try:
+            await resp.write(
+                _format_sse(
+                    "task",
+                    {
+                        "task_id": task.task_id,
+                        "soft_timeout_sec": soft_sec,
+                        "hard_timeout_sec": hard_sec,
+                    },
+                )
+            )
+            while True:
+                now = time.monotonic()
+                wait_s = heartbeat_sec
+                if not soft_sent:
+                    rem_soft = (task.started_monotonic + soft_sec) - now
+                    if rem_soft <= 0:
+                        soft_sent = True
+                        elapsed = round(now - task.started_monotonic, 1)
+                        await resp.write(
+                            _format_sse(
+                                "soft_timeout",
+                                {
+                                    "task_id": task.task_id,
+                                    "elapsed_seconds": elapsed,
+                                    "message": f"答题已超过 {int(round(soft_sec))}s，仍在后台继续运行（完成后自动写入历史；未点击重试将自动显示）",
+                                },
+                            )
+                        )
+                    else:
+                        wait_s = min(wait_s, max(0.05, rem_soft))
+                try:
+                    item = await asyncio.wait_for(q.get(), timeout=wait_s)
+                except asyncio.TimeoutError:
+                    now = time.monotonic()
+                    if not soft_sent and (now - task.started_monotonic) >= soft_sec:
+                        soft_sent = True
+                        elapsed = round(now - task.started_monotonic, 1)
+                        await resp.write(
+                            _format_sse(
+                                "soft_timeout",
+                                {
+                                    "task_id": task.task_id,
+                                    "elapsed_seconds": elapsed,
+                                    "message": f"答题已超过 {int(round(soft_sec))}s，仍在后台继续运行（完成后自动写入历史；未点击重试将自动显示）",
+                                },
+                            )
+                        )
+                    else:
+                        await resp.write(b": keepalive\n\n")
+                    continue
+
+                if item is None:
+                    break
+                ev_name, ev_payload = item
+                await resp.write(_format_sse(ev_name, ev_payload))
+        except (ConnectionResetError, asyncio.CancelledError):
+            logger.info(
+                "client disconnected from bg-enabled task=%s; task continues in background",
+                task.task_id,
+            )
+        finally:
+            task_mgr.unsubscribe(task, q)
+            try:
+                await resp.write_eof()
+            except Exception:
+                pass
+        return resp
+
     stream_gen = runner.solve_stream(
         image_bytes=parsed["image_bytes"],
         images=parsed["images"],
@@ -602,12 +698,26 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
     return resp
 
 
+async def handle_solve_task_status(request: web.Request) -> web.Response:
+    cfg: ServerConfig = request.app["cfg"]
+    if not _check_auth(request, cfg):
+        return web.json_response({"status": "error", "error": "unauthorized"}, status=401)
+    task_id = (request.match_info.get("task_id") or "").strip()
+    task_mgr: SolveTaskManager = request.app["tasks"]
+    snap = task_mgr.get_snapshot(task_id)
+    if snap is None:
+        return web.json_response({"status": "error", "error": "task not found or expired"}, status=404)
+    return web.json_response(snap)
+
+
 async def _on_startup(app: web.Application) -> None:
     runner: QuizRunner = app["runner"]
     runner.start_background_tasks()
 
 
 async def _on_cleanup(app: web.Application) -> None:
+    task_mgr: SolveTaskManager = app["tasks"]
+    await task_mgr.shutdown()
     runner: QuizRunner = app["runner"]
     await runner.shutdown()
 
@@ -619,6 +729,7 @@ def create_app(cfg: Optional[ServerConfig] = None) -> web.Application:
     app["cfg"] = cfg
     app["runner"] = QuizRunner(cfg)
     app["archiver"] = BridgeArchiver(cfg)
+    app["tasks"] = SolveTaskManager()
     app.on_startup.append(_on_startup)
     app.on_cleanup.append(_on_cleanup)
 
@@ -626,6 +737,7 @@ def create_app(cfg: Optional[ServerConfig] = None) -> web.Application:
     app.router.add_get("/api/models", handle_models)
     app.router.add_post("/api/warmup", handle_warmup)
     app.router.add_post("/api/solve", handle_solve)
+    app.router.add_get("/api/solve/task/{task_id}", handle_solve_task_status)
     app.router.add_post("/api/session/close", handle_session_close)
     app.router.add_get("/api/app/latest", handle_app_latest)
     app.router.add_get("/api/app/download/{filename}", handle_app_download)
@@ -635,7 +747,7 @@ def create_app(cfg: Optional[ServerConfig] = None) -> web.Application:
 def main() -> None:
     cfg = load_config()
     logger.info(
-        "Starting SnapQuiz v1.5.2 server on %s:%d | default_model=%s | models=%d | agy_max_turns=%d | codex_max_turns=%d | tool_policy=%s | bridge_group=%d (%s)",
+        "Starting SnapQuiz v1.5.4 server on %s:%d | default_model=%s | models=%d | agy_max_turns=%d | codex_max_turns=%d | tool_policy=%s | bridge_group=%d (%s)",
         cfg.bind_host,
         cfg.bind_port,
         cfg.default_model,

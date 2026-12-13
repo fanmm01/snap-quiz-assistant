@@ -59,6 +59,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etApiToken: EditText
     private lateinit var spModel: Spinner
     private lateinit var cbAllowTools: CheckBox
+    private lateinit var cbAllowBgContinueOnTimeout: CheckBox
     private lateinit var cbShowQuickDock: CheckBox
     private lateinit var boxQuickDockItems: View
     private lateinit var pillDockNext: TextView
@@ -145,6 +146,7 @@ class MainActivity : AppCompatActivity() {
         etApiToken = findViewById(R.id.etApiToken)
         spModel = findViewById(R.id.spModel)
         cbAllowTools = findViewById(R.id.cbAllowTools)
+        cbAllowBgContinueOnTimeout = findViewById(R.id.cbAllowBgContinueOnTimeout)
         cbShowQuickDock = findViewById(R.id.cbShowQuickDock)
         boxQuickDockItems = findViewById(R.id.boxQuickDockItems)
         pillDockNext = findViewById(R.id.pillDockNext)
@@ -187,6 +189,10 @@ class MainActivity : AppCompatActivity() {
         cbAllowTools.isChecked = prefs.allowTools
         cbAllowTools.setOnCheckedChangeListener { _, isChecked ->
             prefs.allowTools = isChecked
+        }
+        cbAllowBgContinueOnTimeout.isChecked = prefs.allowBgContinueOnTimeout
+        cbAllowBgContinueOnTimeout.setOnCheckedChangeListener { _, isChecked ->
+            prefs.allowBgContinueOnTimeout = isChecked
         }
         cbShowQuickDock.isChecked = prefs.showQuickDock
         cbShowQuickDock.setOnCheckedChangeListener { _, isChecked ->
@@ -536,6 +542,7 @@ class MainActivity : AppCompatActivity() {
         prefs.bridgeGroupId = etBridgeGroup.text.toString().ifBlank { BuildConfig.DEFAULT_BRIDGE_GROUP }
         prefs.bridgeMode = if (rbModeNew.isChecked) "new" else "append"
         prefs.allowTools = cbAllowTools.isChecked
+        prefs.allowBgContinueOnTimeout = cbAllowBgContinueOnTimeout.isChecked
         prefs.showQuickDock = cbShowQuickDock.isChecked
         val parsedPages = etScrollMaxPages.text?.toString()?.trim()?.toIntOrNull()
         if (parsedPages != null && parsedPages >= 1) {

@@ -48,6 +48,8 @@ class QuizRunner:
         self._sessions: "OrderedDict[str, QuizSession]" = OrderedDict()
         self._session_lock = asyncio.Lock()
         self._sweeper_task: Optional[asyncio.Task] = None
+        self._overflow_active: Dict[str, int] = {"agy": 0, "codex": 0}
+        self._overflow_runners: set = set()
 
     def engine_name(self, model: str) -> str:
         if model not in self.cfg.allowed_models:
@@ -68,6 +70,7 @@ class QuizRunner:
             "agy": self.agy.warm_status(),
             "codex": self.codex.warm_status(),
             "active_sessions": len(self._sessions),
+            "overflow_active": dict(self._overflow_active),
             "tool_policy": self.cfg.tool_policy,
         }
 
@@ -126,7 +129,38 @@ class QuizRunner:
             self._sessions.clear()
         for s in sessions:
             await self._close_native(s)
-        await asyncio.gather(self.agy.shutdown(), self.codex.shutdown())
+        overflows = list(self._overflow_runners)
+        self._overflow_runners.clear()
+        await asyncio.gather(
+            self.agy.shutdown(),
+            self.codex.shutdown(),
+            *(ov.shutdown() for ov in overflows),
+            return_exceptions=True,
+        )
+
+    def _try_acquire_overflow(self, engine_name: str):
+        primary = self._engine_by_name(engine_name)
+        if not primary.lock.locked():
+            return None
+        if self._overflow_active.get(engine_name, 0) >= self.cfg.max_bg_overflow_per_engine:
+            return None
+        self._overflow_active[engine_name] = self._overflow_active.get(engine_name, 0) + 1
+        if engine_name == "codex":
+            ov = CodexQuizRunner(self.cfg)
+        else:
+            ov = AgyQuizRunner(self.cfg)
+            ov._build_acp_command = self.agy._build_acp_command
+        self._overflow_runners.add(ov)
+        logger.info("Primary %s busy; spawned ephemeral overflow worker (active=%d)", engine_name, self._overflow_active[engine_name])
+        return ov
+
+    async def _release_overflow(self, engine_name: str, ov: Any) -> None:
+        try:
+            with suppress(Exception):
+                await ov.shutdown()
+        finally:
+            self._overflow_runners.discard(ov)
+            self._overflow_active[engine_name] = max(0, self._overflow_active.get(engine_name, 1) - 1)
 
     async def ensure_warm(self, model: str) -> Dict[str, Any]:
         return await self.engine(model).ensure_warm(model)
@@ -173,6 +207,7 @@ class QuizRunner:
         auto_click: bool = False,
         screen_width: int = 0,
         screen_height: int = 0,
+        turn_timeout_sec: Optional[float] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         target_engine_name = self.engine_name(model)
         target_engine = self._engine_by_name(target_engine_name)
@@ -205,17 +240,27 @@ class QuizRunner:
                 screen_h=screen_height,
             )
             final_res: Optional[Dict[str, Any]] = None
-            async for ev in target_engine.solve_turn_stream(
-                model=model,
-                prompt_text=prompt_text,
-                images=eff_images,
-                allow_tools=eff_allow_tools,
-                keep_session_open=True,
-            ):
-                if ev["type"] == "result":
-                    final_res = ev
-                else:
-                    yield ev
+            overflow = self._try_acquire_overflow(target_engine_name)
+            run_engine = overflow if overflow is not None else target_engine
+            keep_open = overflow is None
+            if overflow is None and target_engine.lock.locked():
+                yield {"type": "status", "stage": "queued", "message": "前序后台题目仍在运行，排队等待中…"}
+            try:
+                async for ev in run_engine.solve_turn_stream(
+                    model=model,
+                    prompt_text=prompt_text,
+                    images=eff_images,
+                    allow_tools=eff_allow_tools,
+                    keep_session_open=keep_open,
+                    turn_timeout_sec=turn_timeout_sec,
+                ):
+                    if ev["type"] == "result":
+                        final_res = ev
+                    else:
+                        yield ev
+            finally:
+                if overflow is not None:
+                    await self._release_overflow(target_engine_name, overflow)
 
             if final_res is None:
                 return
@@ -224,9 +269,9 @@ class QuizRunner:
             sess = QuizSession(
                 session_id=new_sid,
                 engine_name=target_engine_name,
-                native_session_id=final_res.get("native_session_id"),
+                native_session_id=final_res.get("native_session_id") if keep_open else None,
                 model=model,
-                work_dir=final_res.get("work_dir"),
+                work_dir=final_res.get("work_dir") if keep_open else None,
                 allow_tools=eff_allow_tools,
                 turn_count=1,
                 last_used=time.monotonic(),
@@ -278,7 +323,7 @@ class QuizRunner:
 
         if existing is not None and self._can_reuse_native(
             existing, target_engine_name, model, eff_allow_tools
-        ):
+        ) and not target_engine.lock.locked():
             prompt_text = followup_instructions(
                 image_count=img_n,
                 followup_text=clean_followup,
@@ -293,6 +338,7 @@ class QuizRunner:
                     work_dir=existing.work_dir,
                     allow_tools=eff_allow_tools,
                     keep_session_open=True,
+                    turn_timeout_sec=turn_timeout_sec,
                 ):
                     if ev["type"] == "result":
                         final_res = ev
@@ -305,30 +351,44 @@ class QuizRunner:
                 existing.work_dir = None
 
         if not used_native:
-            # Cross-engine switch, tool-policy change, base-model switch, or expired native session
+            # Cross-engine switch, tool-policy change, base-model switch, busy primary lock, or expired native session
             context_prefix = ""
             if existing is not None:
                 context_prefix = build_cross_engine_context(existing.history)
-                await self._close_native(existing)
+                if not target_engine.lock.locked():
+                    await self._close_native(existing)
             prompt_text = followup_instructions(
                 image_count=img_n,
                 followup_text=clean_followup,
                 allow_tools=eff_allow_tools,
                 context_prefix=context_prefix,
             )
-            async for ev in target_engine.solve_turn_stream(
-                model=model,
-                prompt_text=prompt_text,
-                images=eff_images,
-                native_session_id=None,
-                work_dir=None,
-                allow_tools=eff_allow_tools,
-                keep_session_open=True,
-            ):
-                if ev["type"] == "result":
-                    final_res = ev
-                else:
-                    yield ev
+            overflow = self._try_acquire_overflow(target_engine_name)
+            run_engine = overflow if overflow is not None else target_engine
+            keep_open = overflow is None
+            if overflow is None and target_engine.lock.locked():
+                yield {"type": "status", "stage": "queued", "message": "前序后台题目仍在运行，排队等待中…"}
+            try:
+                async for ev in run_engine.solve_turn_stream(
+                    model=model,
+                    prompt_text=prompt_text,
+                    images=eff_images,
+                    native_session_id=None,
+                    work_dir=None,
+                    allow_tools=eff_allow_tools,
+                    keep_session_open=keep_open,
+                    turn_timeout_sec=turn_timeout_sec,
+                ):
+                    if ev["type"] == "result":
+                        final_res = ev
+                    else:
+                        yield ev
+            finally:
+                if overflow is not None:
+                    await self._release_overflow(target_engine_name, overflow)
+            if not keep_open and final_res is not None:
+                final_res["native_session_id"] = None
+                final_res["work_dir"] = None
 
         if final_res is None:
             return

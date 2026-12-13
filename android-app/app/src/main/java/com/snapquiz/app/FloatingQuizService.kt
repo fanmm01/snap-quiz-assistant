@@ -71,6 +71,32 @@ class FloatingQuizService : Service() {
         val targetPage: Int = 1
     )
 
+    private data class SolveRequestContext(
+        val requestId: Long,
+        val isFollowup: Boolean,
+        val parentSessionId: String?,
+        val parentHistoryRecordId: Long,
+        val parentQuestionText: String,
+        val parentTurnsSnapshot: List<TurnRecord>,
+        val followupKindLabel: String,
+        val followupUserText: String,
+        val firstImageJpeg: ByteArray?,
+        val usedUnifiedModelId: String,
+        val modelShortLabel: String,
+        val isAutoMode: Boolean,
+        val allowBgContinue: Boolean,
+        val route: SolveRoute,
+        val handle: RequestHandle = RequestHandle(),
+        var job: Job? = null,
+        var softTimeoutRunnable: Runnable? = null,
+        var serverTaskId: String? = null,
+        var hasSoftTimedOut: Boolean = false,
+        var softTimeoutElapsedSec: Int = 150,
+        var detachedToBackground: Boolean = false,
+        var finished: Boolean = false,
+        var persistedToHistory: Boolean = false
+    )
+
     private enum class BubbleMode { IDLE, BUSY, ANSWER_GREEN }
     private enum class TextAttachMode { NONE, SINGLE, CROP, SCROLL }
 
@@ -83,7 +109,9 @@ class FloatingQuizService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var solveJob: Job? = null
+    private var nextSolveRequestId = 0L
+    private var foregroundCtx: SolveRequestContext? = null
+    private val backgroundContexts = LinkedHashMap<Long, SolveRequestContext>()
 
     // Primary overlay window
     private var rootView: OverlayRootLayout? = null
@@ -225,7 +253,7 @@ class FloatingQuizService : Service() {
             stopAutoPilot(reason = null, restoreOverlays = true)
             abortScrollCapture(restoreOverlays = true)
             abortRegionCrop(restoreOverlays = true)
-            cancelAllNetwork()
+            releaseForegroundForNewAction(forceCancelEvenIfTimedOut = false)
             showError("录屏会话已结束，请重新授权截屏权限", reauth = true, canReturnResult = false)
         }
     }
@@ -328,7 +356,33 @@ class FloatingQuizService : Service() {
         ServiceCompat.startForeground(this, NOTIF_ID, notification, fgsType)
     }
 
-    private fun cancelAllNetwork() {
+    private fun releaseForegroundForNewAction(forceCancelEvenIfTimedOut: Boolean = false) {
+        val cur = foregroundCtx ?: return
+        foregroundCtx = null
+        if (!forceCancelEvenIfTimedOut && cur.allowBgContinue && cur.hasSoftTimedOut && !cur.finished) {
+            // Detach timed-out task to finish quietly in background and write full history
+            cur.detachedToBackground = true
+            backgroundContexts[cur.requestId] = cur
+            return
+        }
+        cur.softTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        cur.softTimeoutRunnable = null
+        cur.finished = true
+        cur.handle.cancel()
+        cur.job?.cancel()
+    }
+
+    private fun cancelAllPendingSolves() {
+        releaseForegroundForNewAction(forceCancelEvenIfTimedOut = true)
+        val bgs = ArrayList(backgroundContexts.values)
+        backgroundContexts.clear()
+        for (bg in bgs) {
+            bg.softTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            bg.softTimeoutRunnable = null
+            bg.finished = true
+            bg.handle.cancel()
+            bg.job?.cancel()
+        }
         apiClient.cancelCurrent()
         directClient.cancelCurrent()
     }
@@ -1294,8 +1348,7 @@ class FloatingQuizService : Service() {
         preserveCollapsed: Boolean,
         onCaptured: (CapturedFrame) -> Unit
     ) {
-        solveJob?.cancel()
-        cancelAllNetwork()
+        releaseForegroundForNewAction(forceCancelEvenIfTimedOut = false)
         streamBuffer.setLength(0)
         paneModelPicker.visibility = View.GONE
 
@@ -1364,8 +1417,7 @@ class FloatingQuizService : Service() {
             abortRegionCrop(restoreOverlays = true)
         }
         hideTextFollowupInput()
-        solveJob?.cancel()
-        cancelAllNetwork()
+        releaseForegroundForNewAction(forceCancelEvenIfTimedOut = false)
         paneModelPicker.visibility = View.GONE
 
         isAutoPilotRunning = true
@@ -1808,6 +1860,27 @@ class FloatingQuizService : Service() {
                     expectingAutoPageTurn = false
                     updateAutoPilotBar("🤖 重试第 $qNum 题…")
                     mainHandler.postDelayed({ runAutoPilotCycle(runId, dupRetriesLeft = 0) }, 1500L)
+                }
+            },
+            onAutoSoftTimeout = { elapsedSec ->
+                if (!isAutoPilotRunning || runId != autoPilotRunId) return@executeSolveRequest
+                if (prefs.autoFallbackProvider && fallbackQueue.isNotEmpty()) {
+                    // Detach timed-out attempt to finish in background & write history, while switching provider now
+                    releaseForegroundForNewAction(forceCancelEvenIfTimedOut = false)
+                    val nextPrimaryRefusal = if (triedTrail.size == 1) false else primaryFailedByRefusal
+                    tryAutoFallbackOrStop(
+                        runId = runId,
+                        qNum = qNum,
+                        jpegPages = jpegPages,
+                        failedModelId = targetUnifiedModelId,
+                        reason = "答题超时(${elapsedSec}s)",
+                        fallbackQueue = fallbackQueue,
+                        triedTrail = triedTrail,
+                        lastResult = null,
+                        primaryFailedByRefusal = nextPrimaryRefusal
+                    )
+                } else {
+                    updateAutoPilotBar("⏳ 第 $qNum 题 [$modelShort] 已超 ${elapsedSec}s，后台继续解答中…")
                 }
             }
         )
@@ -2298,8 +2371,7 @@ class FloatingQuizService : Service() {
         currentAutoFrameDiff = null
         expectingAutoPageTurn = false
         if (wasRunning) {
-            solveJob?.cancel()
-            cancelAllNetwork()
+            releaseForegroundForNewAction(forceCancelEvenIfTimedOut = false)
         }
         detachAutoPilotBar()
         if (restoreOverlays) {
@@ -2337,8 +2409,7 @@ class FloatingQuizService : Service() {
             abortRegionCrop(restoreOverlays = true)
         }
         hideTextFollowupInput()
-        solveJob?.cancel()
-        cancelAllNetwork()
+        releaseForegroundForNewAction(forceCancelEvenIfTimedOut = false)
         paneModelPicker.visibility = View.GONE
 
         val effFollowup = isFollowup && !currentSessionId.isNullOrBlank()
@@ -2600,8 +2671,7 @@ class FloatingQuizService : Service() {
             abortRegionCrop(restoreOverlays = true)
         }
         hideTextFollowupInput()
-        solveJob?.cancel()
-        cancelAllNetwork()
+        releaseForegroundForNewAction(forceCancelEvenIfTimedOut = false)
         paneModelPicker.visibility = View.GONE
 
         val effFollowup = isFollowup && !currentSessionId.isNullOrBlank()
@@ -2929,10 +2999,10 @@ class FloatingQuizService : Service() {
         overrideUnifiedModelId: String? = null,
         persistResultOnDone: Boolean = true,
         onAutoDone: ((SolveResult) -> Unit)? = null,
-        onAutoError: ((String) -> Unit)? = null
+        onAutoError: ((String) -> Unit)? = null,
+        onAutoSoftTimeout: ((Int) -> Unit)? = null
     ) {
-        solveJob?.cancel()
-        cancelAllNetwork()
+        releaseForegroundForNewAction(forceCancelEvenIfTimedOut = false)
         paneModelPicker.visibility = View.GONE
         showAnalyzing(initialStatus, preserveCollapsed = preserveCollapsed)
 
@@ -2945,12 +3015,90 @@ class FloatingQuizService : Service() {
         val modelShort = prefs.activeShortLabelFor(targetUnifiedId)
         val screenW = captureManager.displayWidth
         val screenH = captureManager.displayHeight
+        val allowBg = prefs.allowBgContinueOnTimeout
+        val isFu = !sessionId.isNullOrBlank()
+
+        val reqId = ++nextSolveRequestId
+        val ctx = SolveRequestContext(
+            requestId = reqId,
+            isFollowup = isFu,
+            parentSessionId = sessionId,
+            parentHistoryRecordId = if (isFu) currentHistoryRecordId else -1L,
+            parentQuestionText = if (isFu) currentQuestionText else "",
+            parentTurnsSnapshot = if (isFu) ArrayList(sessionTurns) else emptyList(),
+            followupKindLabel = if (isFu) activeFollowupKindLabel else "",
+            followupUserText = if (isFu) activeFollowupUserText else "",
+            firstImageJpeg = if (!isFu) jpegPages.firstOrNull() else null,
+            usedUnifiedModelId = targetUnifiedId,
+            modelShortLabel = modelShort,
+            isAutoMode = autoClick,
+            allowBgContinue = allowBg,
+            route = route
+        )
+        foregroundCtx = ctx
+
+        fun isForegroundOwner(): Boolean =
+            !ctx.detachedToBackground && foregroundCtx?.requestId == ctx.requestId
+
+        fun finishContextCleanup() {
+            ctx.finished = true
+            ctx.softTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            ctx.softTimeoutRunnable = null
+            backgroundContexts.remove(ctx.requestId)
+            if (foregroundCtx?.requestId == ctx.requestId) {
+                foregroundCtx = null
+            }
+        }
+
+        fun triggerSoftTimeoutUi(taskId: String?, elapsedSec: Int, msg: String) {
+            if (ctx.finished || ctx.hasSoftTimedOut) return
+            ctx.hasSoftTimedOut = true
+            ctx.softTimeoutElapsedSec = elapsedSec
+            if (!taskId.isNullOrBlank()) ctx.serverTaskId = taskId
+            ctx.softTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            ctx.softTimeoutRunnable = null
+
+            if (!isForegroundOwner()) return
+            if (onAutoSoftTimeout != null) {
+                onAutoSoftTimeout.invoke(elapsedSec)
+            } else {
+                showSoftTimeoutError(elapsedSec, msg, canReturnResult = ctx.isFollowup && sessionTurns.isNotEmpty())
+            }
+        }
+
+        // For Custom Direct APIs (no SnapQuiz server timer), schedule a matching 150s client-side soft timeout
+        if (allowBg && route is SolveRoute.CustomApi) {
+            val r = Runnable {
+                triggerSoftTimeoutUi(
+                    taskId = null,
+                    elapsedSec = DIRECT_SOFT_TIMEOUT_SEC,
+                    msg = "答题已超过 ${DIRECT_SOFT_TIMEOUT_SEC}s，仍在后台继续运行（完成后自动写入历史；未点击重试将自动显示）"
+                )
+            }
+            ctx.softTimeoutRunnable = r
+            mainHandler.postDelayed(r, DIRECT_SOFT_TIMEOUT_SEC * 1000L)
+        }
 
         val listener = object : SolveStreamListener {
+            override fun onTaskStarted(taskId: String, softTimeoutSec: Int) {
+                mainHandler.post {
+                    ctx.serverTaskId = taskId
+                }
+            }
+
+            override fun onSoftTimeout(taskId: String?, elapsedSec: Int, message: String) {
+                mainHandler.post {
+                    triggerSoftTimeoutUi(taskId, elapsedSec, message)
+                }
+            }
+
             override fun onStatus(stage: String, message: String) {
                 mainHandler.post {
+                    if (!isForegroundOwner()) return@post
                     if (paneAnalyzing.visibility == View.VISIBLE) {
                         tvStageStatus.text = message
+                    } else if (ctx.hasSoftTimedOut && paneError.visibility == View.VISIBLE) {
+                        tvErrorMsg.text = buildSoftTimeoutBanner(ctx.softTimeoutElapsedSec, message)
                     }
                     if (isAutoPilotRunning && onAutoDone != null) {
                         updateAutoPilotBar("🤖 第 ${autoQuestionsCompleted + 1} 题 [$modelShort] · $message")
@@ -2960,40 +3108,92 @@ class FloatingQuizService : Service() {
 
             override fun onDelta(deltaText: String) {
                 mainHandler.post {
+                    if (!isForegroundOwner()) return@post
                     streamBuffer.append(deltaText)
-                    svStreamPreview.visibility = View.VISIBLE
-                    tvStreamPreview.text = streamBuffer.toString()
-                    svStreamPreview.post { svStreamPreview.fullScroll(ScrollView.FOCUS_DOWN) }
+                    if (paneAnalyzing.visibility == View.VISIBLE) {
+                        svStreamPreview.visibility = View.VISIBLE
+                        tvStreamPreview.text = streamBuffer.toString()
+                        svStreamPreview.post { svStreamPreview.fullScroll(ScrollView.FOCUS_DOWN) }
+                    } else if (ctx.hasSoftTimedOut && paneError.visibility == View.VISIBLE) {
+                        tvErrorMsg.text = buildSoftTimeoutBanner(
+                            ctx.softTimeoutElapsedSec,
+                            "正在输出解答（已接收 ${streamBuffer.length} 字）…"
+                        )
+                    }
                 }
             }
 
             override fun onDone(result: SolveResult) {
                 mainHandler.post {
-                    if (persistResultOnDone) {
-                        handleSolveDone(result, isAutoMode = autoClick, usedUnifiedModelId = targetUnifiedId)
+                    val wasForeground = isForegroundOwner()
+                    val wasSoftTimedOut = ctx.hasSoftTimedOut
+                    finishContextCleanup()
+
+                    if (wasForeground) {
+                        if (persistResultOnDone) {
+                            ctx.persistedToHistory = true
+                            handleSolveDone(
+                                res = result,
+                                isAutoMode = autoClick,
+                                usedUnifiedModelId = targetUnifiedId,
+                                firstImageOverride = ctx.firstImageJpeg
+                            )
+                            if (wasSoftTimedOut) {
+                                Toast.makeText(
+                                    this@FloatingQuizService,
+                                    "✓ 超时题目已完成并自动显示",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                        onAutoDone?.invoke(result)
+                    } else if (ctx.allowBgContinue && !ctx.persistedToHistory) {
+                        // User already clicked Retry or moved to another question:
+                        // silently write the full result to history without disturbing foreground UI!
+                        ctx.persistedToHistory = true
+                        persistDetachedBackgroundResult(ctx, result)
+                        val ansTag = extractBubbleAnswer(result.answer) ?: "详见历史记录"
+                        Toast.makeText(
+                            this@FloatingQuizService,
+                            "✓ 后台超时题目已完成并写入历史（$ansTag）",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
-                    onAutoDone?.invoke(result)
                 }
             }
 
             override fun onError(message: String) {
                 mainHandler.post {
+                    val wasForeground = isForegroundOwner()
+                    finishContextCleanup()
+
+                    if (!wasForeground) {
+                        if (ctx.allowBgContinue && ctx.hasSoftTimedOut) {
+                            Toast.makeText(
+                                this@FloatingQuizService,
+                                "⚠ 后台超时题目最终失败：${message.take(40)}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        return@post
+                    }
+
                     if (onAutoError != null) {
                         onAutoError.invoke(message)
                     } else {
                         showError(
                             message,
                             reauth = false,
-                            canReturnResult = activeRequestIsFollowup && sessionTurns.isNotEmpty()
+                            canReturnResult = ctx.isFollowup && sessionTurns.isNotEmpty()
                         )
                     }
                 }
             }
         }
 
-        when (route) {
+        val job = when (route) {
             is SolveRoute.CustomApi -> {
-                solveJob = serviceScope.launch {
+                serviceScope.launch {
                     directClient.solveBlocking(
                         profile = route.profile,
                         modelId = route.rawModelId,
@@ -3004,6 +3204,9 @@ class FloatingQuizService : Service() {
                         autoClick = autoClick,
                         screenWidth = screenW,
                         screenHeight = screenH,
+                        continueOnTimeout = allowBg,
+                        hardTimeoutMs = BG_HARD_TIMEOUT_MS,
+                        handle = ctx.handle,
                         listener = listener
                     )
                 }
@@ -3015,7 +3218,7 @@ class FloatingQuizService : Service() {
                 val bridgeMode = prefs.bridgeMode
                 val allowTools = prefs.allowTools
 
-                solveJob = serviceScope.launch {
+                serviceScope.launch {
                     apiClient.solveBlocking(
                         serverUrl = url,
                         token = token,
@@ -3030,16 +3233,18 @@ class FloatingQuizService : Service() {
                         autoClick = autoClick,
                         screenWidth = screenW,
                         screenHeight = screenH,
+                        continueOnTimeout = allowBg,
+                        handle = ctx.handle,
                         listener = listener
                     )
                 }
             }
         }
+        ctx.job = job
     }
 
     private fun cancelSolve() {
-        solveJob?.cancel()
-        cancelAllNetwork()
+        releaseForegroundForNewAction(forceCancelEvenIfTimedOut = true)
         if (activeRequestIsFollowup && sessionTurns.isNotEmpty()) {
             restoreResultPane()
         } else {
@@ -3075,7 +3280,8 @@ class FloatingQuizService : Service() {
     private fun handleSolveDone(
         res: SolveResult,
         isAutoMode: Boolean,
-        usedUnifiedModelId: String = prefs.selectedUnifiedModelId
+        usedUnifiedModelId: String = prefs.selectedUnifiedModelId,
+        firstImageOverride: ByteArray? = null
     ) {
         if (res.sessionId.isNotBlank()) {
             currentSessionId = res.sessionId
@@ -3122,10 +3328,81 @@ class FloatingQuizService : Service() {
             combinedExp = combinedExp,
             questionText = currentQuestionText,
             followupCount = (sessionTurns.size - 1).coerceAtLeast(0),
-            isAutoMode = isAutoMode
+            isAutoMode = isAutoMode,
+            firstImageOverride = firstImageOverride
         )
 
         renderResult(res.bridge, combinedExp = combinedExp, scrollToBottom = isFollowup)
+    }
+
+    private fun persistDetachedBackgroundResult(ctx: SolveRequestContext, res: SolveResult) {
+        val effectiveUnifiedId = if (ctx.usedUnifiedModelId.startsWith(ProviderProfile.CUSTOM_PREFIX)) {
+            ctx.usedUnifiedModelId
+        } else {
+            res.model.ifBlank { ctx.usedUnifiedModelId }
+        }
+        val providerName = prefs.getActiveProviderName(effectiveUnifiedId)
+        val modelLabel = prefs.activeShortLabelFor(effectiveUnifiedId)
+        val bridgeRef = res.bridge?.ref.orEmpty()
+        val isFollowupWithParent = ctx.isFollowup && ctx.parentHistoryRecordId > 0L
+
+        if (!isFollowupWithParent) {
+            val exp = res.explanation.ifBlank { res.rawText }
+            serviceScope.launch {
+                try {
+                    historyStore.insertRecord(
+                        providerName = providerName,
+                        modelId = effectiveUnifiedId,
+                        modelLabel = modelLabel,
+                        question = res.question,
+                        answer = res.answer,
+                        explanation = exp,
+                        firstImageJpeg = ctx.firstImageJpeg,
+                        bridgeRef = bridgeRef,
+                        isAutoMode = ctx.isAutoMode
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+            return
+        }
+
+        val mergedTurns = ArrayList(ctx.parentTurnsSnapshot)
+        mergedTurns.add(
+            TurnRecord(
+                turnIndex = mergedTurns.size + 1,
+                kindLabel = ctx.followupKindLabel.ifBlank { "追问" },
+                userText = ctx.followupUserText,
+                model = effectiveUnifiedId,
+                question = res.question,
+                answer = res.answer,
+                explanation = res.explanation,
+                rawText = res.rawText,
+                durationSeconds = res.durationSeconds,
+                warmHit = res.warmHit,
+                toolCallsUsed = res.toolCallsUsed
+            )
+        )
+        val combinedExp = buildCombinedExplanationFrom(mergedTurns)
+        val updatedQ = when {
+            res.question.isBlank() -> ctx.parentQuestionText
+            ctx.parentQuestionText.isBlank() -> res.question
+            else -> "${ctx.parentQuestionText}\n\n[补充题干]\n${res.question}"
+        }
+        val fuCount = (mergedTurns.size - 1).coerceAtLeast(1)
+        serviceScope.launch {
+            try {
+                historyStore.updateFollowup(
+                    recordId = ctx.parentHistoryRecordId,
+                    latestAnswer = res.answer,
+                    combinedExplanation = combinedExp,
+                    updatedQuestion = updatedQ,
+                    followupCount = fuCount,
+                    bridgeRef = bridgeRef
+                )
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun persistToLocalHistory(
@@ -3135,12 +3412,13 @@ class FloatingQuizService : Service() {
         combinedExp: String,
         questionText: String,
         followupCount: Int,
-        isAutoMode: Boolean
+        isAutoMode: Boolean,
+        firstImageOverride: ByteArray? = null
     ) {
         val providerName = prefs.getActiveProviderName(effectiveUnifiedId)
         val modelLabel = prefs.activeShortLabelFor(effectiveUnifiedId)
         val bridgeRef = res.bridge?.ref.orEmpty()
-        val thumbSrc = if (!isFollowup) lastRequestFirstImage else null
+        val thumbSrc = if (!isFollowup) (firstImageOverride ?: lastRequestFirstImage) else null
 
         serviceScope.launch {
             try {
@@ -3252,10 +3530,12 @@ class FloatingQuizService : Service() {
         paneError.visibility = View.GONE
     }
 
-    private fun buildCombinedExplanationText(): String {
-        if (sessionTurns.isEmpty()) return ""
+    private fun buildCombinedExplanationText(): String = buildCombinedExplanationFrom(sessionTurns)
+
+    private fun buildCombinedExplanationFrom(turns: List<TurnRecord>): String {
+        if (turns.isEmpty()) return ""
         val sb = StringBuilder()
-        sessionTurns.forEachIndexed { idx, turn ->
+        turns.forEachIndexed { idx, turn ->
             val body = turn.explanation.ifBlank { turn.rawText }
             if (idx == 0) {
                 sb.append(body)
@@ -3274,9 +3554,34 @@ class FloatingQuizService : Service() {
         return sb.toString()
     }
 
+    private fun buildSoftTimeoutBanner(elapsedSec: Int, liveStatus: String? = null): String {
+        val base = "⏱ 答题已超过 ${elapsedSec}s，仍在后台继续运行中…\n" +
+            "完成后会自动写入完整历史；若未点击「重试」，出结果后将自动显示在此界面。"
+        val status = liveStatus?.trim().orEmpty()
+        return if (status.isNotEmpty()) "$base\n\n当前状态：$status" else base
+    }
+
+    private fun showSoftTimeoutError(elapsedSec: Int, message: String, canReturnResult: Boolean) {
+        hideTextFollowupInput()
+        updateBubble(BubbleMode.BUSY, "⏳")
+        tvErrorMsg.setTextColor(0xFFFDE68A.toInt())
+        tvErrorMsg.text = if (message.contains("后台继续运行")) {
+            buildSoftTimeoutBanner(elapsedSec)
+        } else {
+            "⏱ $message\n\n完成后会自动写入完整历史；若未点击「重试」，出结果后将自动显示在此界面。"
+        }
+        btnErrorBack.text = if (canReturnResult) "返回原题" else "返回"
+        btnErrorRetry.text = if (canReturnResult) "重试追问" else "重试截屏答题"
+        paneIdle.visibility = View.GONE
+        paneAnalyzing.visibility = View.GONE
+        paneResult.visibility = View.GONE
+        paneError.visibility = View.VISIBLE
+    }
+
     private fun showError(msg: String, reauth: Boolean, canReturnResult: Boolean) {
         hideTextFollowupInput()
         updateBubble(BubbleMode.IDLE, "!")
+        tvErrorMsg.setTextColor(0xFFFCA5A5.toInt())
         tvErrorMsg.text = msg
         btnErrorBack.text = if (canReturnResult) "返回原题" else "返回"
         btnErrorRetry.text = when {
@@ -3334,8 +3639,7 @@ class FloatingQuizService : Service() {
         abortScrollCapture(restoreOverlays = false)
         abortRegionCrop(restoreOverlays = false)
         hideTextFollowupInput()
-        solveJob?.cancel()
-        cancelAllNetwork()
+        cancelAllPendingSolves()
         serviceScope.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         captureManager.destroy()
@@ -3368,6 +3672,8 @@ class FloatingQuizService : Service() {
         private const val CHANNEL_ID = "snapquiz_overlay_channel"
         private const val NOTIF_ID = 1001
         private const val AUTO_PAGE_TURN_RETRIES = 2
+        private const val DIRECT_SOFT_TIMEOUT_SEC = 150
+        private const val BG_HARD_TIMEOUT_MS = 900_000
 
         @Volatile
         var isRunning: Boolean = false

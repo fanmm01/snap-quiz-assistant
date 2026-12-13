@@ -84,6 +84,8 @@ class ServerConfig:
     work_subdir: str
     max_concurrency: int
     timeout_sec: int
+    bg_hard_timeout_sec: int
+    max_bg_overflow_per_engine: int
     max_image_bytes: int
     max_images_per_turn: int
     max_total_image_bytes: int
@@ -177,6 +179,11 @@ def load_config() -> ServerConfig:
         work_subdir=os.getenv("SNAPQUIZ_WORK_SUBDIR", "snapquiz-work").strip() or "snapquiz-work",
         max_concurrency=max(1, int(os.getenv("SNAPQUIZ_MAX_CONCURRENCY", "2"))),
         timeout_sec=max(30, int(os.getenv("SNAPQUIZ_TIMEOUT_SEC", "150"))),
+        bg_hard_timeout_sec=max(
+            max(30, int(os.getenv("SNAPQUIZ_TIMEOUT_SEC", "150"))),
+            int(os.getenv("SNAPQUIZ_BG_TIMEOUT_SEC", "900")),
+        ),
+        max_bg_overflow_per_engine=max(0, min(4, int(os.getenv("SNAPQUIZ_MAX_BG_OVERFLOW", "1")))),
         max_image_bytes=max_image_bytes,
         max_images_per_turn=max_images_per_turn,
         max_total_image_bytes=max_total_image_bytes,
