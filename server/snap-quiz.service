@@ -1,0 +1,24 @@
+[Unit]
+Description=SnapQuiz Android Screenshot Q&A Backend (agy + logai Bridge)
+After=network.target mihomo.service logai.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/snap-quiz-server
+EnvironmentFile=-/etc/snap-quiz/env
+Environment=PYTHONUNBUFFERED=1
+Environment=HTTP_PROXY=http://127.0.0.1:9981
+Environment=HTTPS_PROXY=http://127.0.0.1:9981
+Environment=ALL_PROXY=socks5h://127.0.0.1:9981
+Environment=NO_PROXY=localhost,127.0.0.1,::1
+Environment=http_proxy=http://127.0.0.1:9981
+Environment=https_proxy=http://127.0.0.1:9981
+Environment=all_proxy=socks5h://127.0.0.1:9981
+Environment=no_proxy=localhost,127.0.0.1,::1
+ExecStart=/usr/bin/python3 /opt/snap-quiz-server/app.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

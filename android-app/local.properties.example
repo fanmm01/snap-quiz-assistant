@@ -1,0 +1,7 @@
+# Copy to local.properties and fill in your local SDK path and optional defaults
+sdk.dir=C\:\\Path\\To\\Android\\Sdk
+snapquiz.defaultUrl=http://YOUR_SERVER_IP:18765
+snapquiz.defaultToken=
+snapquiz.defaultModel=gemini-4-neon-medium
+snapquiz.defaultBridgeGroup=100000000
+snapquiz.defaultBridgeMode=append

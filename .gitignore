@@ -1,0 +1,16 @@
+local.properties
+keystore.properties
+*.jks
+*.keystore
+*.apk
+keystore/
+.gradle/
+build/
+app/build/
+.idea/
+*.iml
+__pycache__/
+*.pyc
+.env
+hs_err_pid*.log
+replay_pid*.log

@@ -1,0 +1,278 @@
+package com.snapquiz.app
+
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
+
+data class BridgeInfo(
+    val ok: Boolean,
+    val ref: String,
+    val shortRef: String,
+    val name: String,
+    val contentUrl: String,
+    val questionNo: Int,
+    val error: String
+)
+
+data class SolveResult(
+    val model: String,
+    val question: String,
+    val answer: String,
+    val explanation: String,
+    val rawText: String,
+    val durationSeconds: Double,
+    val bridge: BridgeInfo?
+)
+
+data class ModelsTestResult(
+    val ok: Boolean,
+    val message: String,
+    val defaultModel: String? = null,
+    val modelLabel: String? = null
+)
+
+interface SolveStreamListener {
+    fun onStatus(stage: String, message: String)
+    fun onDelta(deltaText: String)
+    fun onDone(result: SolveResult)
+    fun onError(message: String)
+}
+
+class ApiClient {
+    private val activeConnection = AtomicReference<HttpURLConnection?>(null)
+
+    fun cancelCurrent() {
+        val conn = activeConnection.getAndSet(null)
+        try {
+            conn?.disconnect()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun testConnection(serverUrl: String, token: String): ModelsTestResult {
+        val base = serverUrl.trim().trimEnd('/')
+        if (base.isEmpty()) return ModelsTestResult(false, "请填写服务器地址")
+
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("$base/api/models").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8000
+                readTimeout = 10000
+                if (token.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+            if (code == 401) {
+                ModelsTestResult(false, "鉴权失败 (401)：请检查 API Token")
+            } else if (code !in 200..299) {
+                ModelsTestResult(false, "连接失败 (HTTP $code): ${body.take(120)}")
+            } else {
+                val json = JSONObject(body)
+                val defModel = json.optString("default_model", BuildConfig.DEFAULT_MODEL)
+                val modelsArr = json.optJSONArray("models")
+                val label = if (modelsArr != null && modelsArr.length() > 0) {
+                    modelsArr.getJSONObject(0).optString("label", defModel)
+                } else {
+                    defModel
+                }
+                ModelsTestResult(
+                    ok = true,
+                    message = "连接成功 · 模型: $label",
+                    defaultModel = defModel,
+                    modelLabel = label
+                )
+            }
+        } catch (e: Throwable) {
+            ModelsTestResult(false, "无法连接服务器: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun solveScreenshotBlocking(
+        serverUrl: String,
+        token: String,
+        model: String,
+        bridgeGroupId: String,
+        bridgeMode: String,
+        jpegBytes: ByteArray,
+        listener: SolveStreamListener
+    ) {
+        cancelCurrent()
+
+        val base = serverUrl.trim().trimEnd('/')
+        val boundary = "----SnapQuizApp" + UUID.randomUUID().toString().replace("-", "")
+        val payload = buildMultipartBody(
+            boundary = boundary,
+            fields = mapOf(
+                "model" to model,
+                "bridge_group_id" to bridgeGroupId,
+                "bridge_mode" to bridgeMode,
+                "stream" to "1"
+            ),
+            fileField = "image",
+            fileName = "screenshot.jpg",
+            mimeType = "image/jpeg",
+            fileBytes = jpegBytes
+        )
+
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL("$base/api/solve").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                doInput = true
+                useCaches = false
+                connectTimeout = 15000
+                readTimeout = 150000
+                setFixedLengthStreamingMode(payload.size)
+                setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                setRequestProperty("Accept", "text/event-stream")
+                if (token.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+            }
+            activeConnection.set(conn)
+
+            listener.onStatus("uploading", "正在上传截图 (${jpegBytes.size / 1024} KB)…")
+            conn.outputStream.use { os ->
+                os.write(payload)
+                os.flush()
+            }
+
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val errBody = conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+                val errMsg = try {
+                    JSONObject(errBody).optString("error", errBody)
+                } catch (_: Throwable) {
+                    errBody
+                }.ifBlank { "HTTP $code" }
+                listener.onError("服务端返回错误 ($code): $errMsg")
+                return
+            }
+
+            var currentEvent = ""
+            var receivedDone = false
+            BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    when {
+                        line.startsWith("event:") -> {
+                            currentEvent = line.substring(6).trim()
+                        }
+                        line.startsWith("data:") -> {
+                            val dataStr = line.substring(5).trim()
+                            if (dataStr.isEmpty()) continue
+                            val obj = JSONObject(dataStr)
+                            when (currentEvent) {
+                                "status" -> {
+                                    listener.onStatus(
+                                        obj.optString("stage", ""),
+                                        obj.optString("message", "分析中…")
+                                    )
+                                }
+                                "delta" -> {
+                                    val delta = obj.optString("text", "")
+                                    if (delta.isNotEmpty()) {
+                                        listener.onDelta(delta)
+                                    }
+                                }
+                                "done" -> {
+                                    receivedDone = true
+                                    val bObj = obj.optJSONObject("bridge")
+                                    val bridgeInfo = bObj?.let {
+                                        BridgeInfo(
+                                            ok = it.optBoolean("ok", false),
+                                            ref = it.optString("ref", ""),
+                                            shortRef = it.optString("short_ref", ""),
+                                            name = it.optString("name", ""),
+                                            contentUrl = it.optString("content_url", ""),
+                                            questionNo = it.optInt("question_no", 0),
+                                            error = it.optString("error", "")
+                                        )
+                                    }
+                                    listener.onDone(
+                                        SolveResult(
+                                            model = obj.optString("model", model),
+                                            question = obj.optString("question", ""),
+                                            answer = obj.optString("answer", ""),
+                                            explanation = obj.optString("explanation", ""),
+                                            rawText = obj.optString("raw_text", ""),
+                                            durationSeconds = obj.optDouble("duration_seconds", 0.0),
+                                            bridge = bridgeInfo
+                                        )
+                                    )
+                                    return
+                                }
+                                "error" -> {
+                                    listener.onError(obj.optString("error", "未知解题错误"))
+                                    return
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!receivedDone) {
+                listener.onError("连接提前中断，未收到完整解答")
+            }
+        } catch (e: Throwable) {
+            if (activeConnection.get() == null) {
+                // Intentionally cancelled by user
+                return
+            }
+            listener.onError("网络请求异常: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            activeConnection.compareAndSet(conn, null)
+            try {
+                conn?.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun buildMultipartBody(
+        boundary: String,
+        fields: Map<String, String>,
+        fileField: String,
+        fileName: String,
+        mimeType: String,
+        fileBytes: ByteArray
+    ): ByteArray {
+        val out = ByteArrayOutputStream(fileBytes.size + 1024)
+        val crlf = "\r\n".toByteArray(StandardCharsets.UTF_8)
+
+        for ((k, v) in fields) {
+            out.write("--$boundary\r\n".toByteArray(StandardCharsets.UTF_8))
+            out.write("Content-Disposition: form-data; name=\"$k\"\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+            out.write(v.toByteArray(StandardCharsets.UTF_8))
+            out.write(crlf)
+        }
+
+        out.write("--$boundary\r\n".toByteArray(StandardCharsets.UTF_8))
+        out.write(
+            "Content-Disposition: form-data; name=\"$fileField\"; filename=\"$fileName\"\r\n"
+                .toByteArray(StandardCharsets.UTF_8)
+        )
+        out.write("Content-Type: $mimeType\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+        out.write(fileBytes)
+        out.write(crlf)
+        out.write("--$boundary--\r\n".toByteArray(StandardCharsets.UTF_8))
+        return out.toByteArray()
+    }
+}

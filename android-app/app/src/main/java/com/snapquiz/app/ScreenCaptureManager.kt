@@ -1,0 +1,305 @@
+package com.snapquiz.app
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.Image
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.WindowManager
+import java.io.ByteArrayOutputStream
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+/**
+ * Maintains a SINGLE long-lived MediaProjection + VirtualDisplay + ImageReader session.
+ * Complies with Android 14/15/16 single-use MediaProjection token requirements:
+ * - Registers MediaProjection.Callback BEFORE createVirtualDisplay().
+ * - Never calls getMediaProjection() or createVirtualDisplay() twice per grant.
+ * - Handles resize via virtualDisplay.resize() + swapping ImageReader surface.
+ */
+class ScreenCaptureManager(
+    private val context: Context,
+    private val onSessionStopped: () -> Unit
+) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val captureThread = HandlerThread("SnapQuizCapture").apply { start() }
+    private val captureHandler = Handler(captureThread.looper)
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+
+    private var width: Int = 1080
+    private var height: Int = 1920
+    private var densityDpi: Int = 320
+
+    private val lock = Any()
+    private var inCleanWindow = false
+    private var cleanWindowBitmap: Bitmap? = null
+    private var fallbackBitmap: Bitmap? = null
+    @Volatile
+    private var active = false
+
+    val isActive: Boolean
+        get() = active && mediaProjection != null && virtualDisplay != null
+
+    fun start(resultCode: Int, data: Intent): Boolean {
+        stop()
+
+        val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val projection = mgr.getMediaProjection(resultCode, data) ?: return false
+        mediaProjection = projection
+
+        resolveDisplayMetrics()
+
+        projection.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                active = false
+                releaseResources()
+                mainHandler.post { onSessionStopped() }
+            }
+
+            override fun onCapturedContentResize(newWidth: Int, newHeight: Int) {
+                if (newWidth <= 0 || newHeight <= 0) return
+                captureHandler.post {
+                    resizeSurface(newWidth, newHeight)
+                }
+            }
+        }, captureHandler)
+
+        val reader = createReader(width, height)
+        imageReader = reader
+        virtualDisplay = projection.createVirtualDisplay(
+            "SnapQuizDisplay",
+            width,
+            height,
+            densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            reader.surface,
+            null,
+            captureHandler
+        )
+        active = true
+        return true
+    }
+
+    /**
+     * Call immediately BEFORE hiding the floating overlay so subsequent compositor frames
+     * (without the overlay) are captured into [cleanWindowBitmap].
+     */
+    fun beginCleanCaptureWindow() {
+        synchronized(lock) {
+            cleanWindowBitmap?.recycle()
+            cleanWindowBitmap = null
+            inCleanWindow = true
+        }
+    }
+
+    /**
+     * Collects the cleanest post-hide frame and encodes it as a resized JPEG (<= 1600px max edge).
+     * Must be called after waiting ~160ms with the overlay invisible.
+     */
+    fun finishCaptureAsJpeg(
+        maxEdgePx: Int = 1600,
+        jpegQuality: Int = 85,
+        onResult: (ByteArray?) -> Unit
+    ) {
+        captureHandler.post {
+            val picked = takeCapturedOrWait(extraWaitMs = 300L)
+            if (picked == null) {
+                mainHandler.post { onResult(null) }
+                return@post
+            }
+            val jpeg = try {
+                encodeScaledJpeg(picked, maxEdgePx, jpegQuality)
+            } catch (_: Throwable) {
+                null
+            } finally {
+                picked.recycle()
+            }
+            mainHandler.post { onResult(jpeg) }
+        }
+    }
+
+    private fun takeCapturedOrWait(extraWaitMs: Long): Bitmap? {
+        val deadline = System.currentTimeMillis() + extraWaitMs
+        while (true) {
+            synchronized(lock) {
+                val bmp = cleanWindowBitmap
+                if (bmp != null && !bmp.isRecycled) {
+                    cleanWindowBitmap = null
+                    inCleanWindow = false
+                    return bmp
+                }
+            }
+            if (System.currentTimeMillis() >= deadline) break
+            try {
+                Thread.sleep(25L)
+            } catch (_: InterruptedException) {
+                break
+            }
+        }
+        synchronized(lock) {
+            inCleanWindow = false
+            val fb = fallbackBitmap
+            if (fb != null && !fb.isRecycled) {
+                return fb.copy(Bitmap.Config.ARGB_8888, false)
+            }
+            return null
+        }
+    }
+
+    private fun createReader(w: Int, h: Int): ImageReader {
+        return ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2).apply {
+            setOnImageAvailableListener({ reader ->
+                val img = try {
+                    reader.acquireLatestImage()
+                } catch (_: Throwable) {
+                    null
+                } ?: return@setOnImageAvailableListener
+
+                try {
+                    val bmp = imageToBitmap(img) ?: return@setOnImageAvailableListener
+                    synchronized(lock) {
+                        if (inCleanWindow) {
+                            cleanWindowBitmap?.recycle()
+                            cleanWindowBitmap = bmp
+                        } else {
+                            // Keep one fallback frame in case single-app capture is completely static
+                            fallbackBitmap?.recycle()
+                            fallbackBitmap = bmp
+                        }
+                    }
+                } finally {
+                    try {
+                        img.close()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }, captureHandler)
+        }
+    }
+
+    private fun resizeSurface(newW: Int, newH: Int) {
+        if (!active || virtualDisplay == null) return
+        if (newW == width && newH == height) return
+        width = newW
+        height = newH
+        val oldReader = imageReader
+        val newReader = createReader(width, height)
+        imageReader = newReader
+        try {
+            virtualDisplay?.resize(width, height, densityDpi)
+            virtualDisplay?.surface = newReader.surface
+        } catch (_: Throwable) {
+        }
+        try {
+            oldReader?.close()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun resolveDisplayMetrics() {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        densityDpi = context.resources.displayMetrics.densityDpi
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.maximumWindowMetrics.bounds
+            width = bounds.width().coerceAtLeast(1)
+            height = bounds.height().coerceAtLeast(1)
+        } else {
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(dm)
+            width = dm.widthPixels.coerceAtLeast(1)
+            height = dm.heightPixels.coerceAtLeast(1)
+            densityDpi = dm.densityDpi
+        }
+    }
+
+    private fun imageToBitmap(image: Image): Bitmap? {
+        val plane = image.planes.firstOrNull() ?: return null
+        val buffer = plane.buffer ?: return null
+        val imgW = image.width
+        val imgH = image.height
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        if (pixelStride <= 0 || imgW <= 0 || imgH <= 0) return null
+
+        val rowPadding = rowStride - pixelStride * imgW
+        val paddedW = imgW + rowPadding / pixelStride
+        val rawBmp = Bitmap.createBitmap(paddedW, imgH, Bitmap.Config.ARGB_8888)
+        rawBmp.copyPixelsFromBuffer(buffer)
+        return if (paddedW == imgW) {
+            rawBmp
+        } else {
+            val cropped = Bitmap.createBitmap(rawBmp, 0, 0, imgW, imgH)
+            rawBmp.recycle()
+            cropped
+        }
+    }
+
+    private fun encodeScaledJpeg(src: Bitmap, maxEdgePx: Int, quality: Int): ByteArray {
+        val maxDim = max(src.width, src.height)
+        val targetBmp = if (maxDim > maxEdgePx) {
+            val ratio = maxEdgePx.toFloat() / maxDim.toFloat()
+            val nw = (src.width * ratio).roundToInt().coerceAtLeast(1)
+            val nh = (src.height * ratio).roundToInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(src, nw, nh, true)
+        } else {
+            src
+        }
+
+        val baos = ByteArrayOutputStream(128 * 1024)
+        targetBmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+        if (targetBmp !== src) {
+            targetBmp.recycle()
+        }
+        return baos.toByteArray()
+    }
+
+    private fun releaseResources() {
+        synchronized(lock) {
+            inCleanWindow = false
+            cleanWindowBitmap?.recycle()
+            cleanWindowBitmap = null
+            fallbackBitmap?.recycle()
+            fallbackBitmap = null
+        }
+        try {
+            virtualDisplay?.release()
+        } catch (_: Throwable) {
+        }
+        virtualDisplay = null
+        try {
+            imageReader?.close()
+        } catch (_: Throwable) {
+        }
+        imageReader = null
+    }
+
+    fun stop() {
+        active = false
+        val proj = mediaProjection
+        mediaProjection = null
+        releaseResources()
+        try {
+            proj?.stop()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun destroy() {
+        stop()
+        captureThread.quitSafely()
+    }
+}
