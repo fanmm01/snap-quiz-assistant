@@ -656,6 +656,17 @@
                     android:textColor="#F8FAFC"
                     android:textStyle="bold" />
             </LinearLayout>
+
+            <CheckBox
+                android:id="@+id/cbAutoStopOnSamePage"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:buttonTint="#38BDF8"
+                android:checked="true"
+                android:text="防死循环：连续未翻页自动停止（推荐开启）"
+                android:textColor="#CBD5E1"
+                android:textSize="12sp" />
         </LinearLayout>
 
         <!-- logai Bridge Card -->

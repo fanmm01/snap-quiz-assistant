@@ -66,6 +66,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvSettleMin: TextView
     private lateinit var tvSettleMax: TextView
     private lateinit var tvAutoMaxQ: TextView
+    private lateinit var cbAutoStopOnSamePage: CheckBox
     private lateinit var etBridgeGroup: EditText
     private lateinit var rgBridgeMode: RadioGroup
     private lateinit var rbModeAppend: RadioButton
@@ -141,6 +142,7 @@ class MainActivity : AppCompatActivity() {
         tvSettleMin = findViewById(R.id.tvSettleMin)
         tvSettleMax = findViewById(R.id.tvSettleMax)
         tvAutoMaxQ = findViewById(R.id.tvAutoMaxQ)
+        cbAutoStopOnSamePage = findViewById(R.id.cbAutoStopOnSamePage)
         etBridgeGroup = findViewById(R.id.etBridgeGroup)
         rgBridgeMode = findViewById(R.id.rgBridgeMode)
         rbModeAppend = findViewById(R.id.rbModeAppend)
@@ -343,6 +345,10 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.btnAutoMaxQPlus).setOnClickListener {
             prefs.autoMaxQuestions = prefs.autoMaxQuestions + 5
             refreshAutoDelayLabels()
+        }
+        cbAutoStopOnSamePage.isChecked = prefs.autoStopOnSamePage
+        cbAutoStopOnSamePage.setOnCheckedChangeListener { _, isChecked ->
+            prefs.autoStopOnSamePage = isChecked
         }
         refreshAutoDelayLabels()
     }

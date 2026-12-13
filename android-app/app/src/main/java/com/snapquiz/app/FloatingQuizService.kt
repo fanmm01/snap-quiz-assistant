@@ -170,7 +170,7 @@ class FloatingQuizService : Service() {
     private var isScrollCapturing = false
     private var scrollCaptureRunId = 0
     private val scrollPages = ArrayList<ByteArray>()
-    private var scrollLastSignature: ByteArray? = null
+    private var scrollLastFingerprint: PageFingerprint? = null
     private var scrollIsFollowup = false
     private var scrollFollowupText: String? = null
     private var scrollPreserveCollapsed = false
@@ -184,7 +184,12 @@ class FloatingQuizService : Service() {
     private var isAutoPilotPaused = false
     private var autoPilotRunId = 0
     private var autoQuestionsCompleted = 0
-    private var lastAutoFrameSig: ByteArray? = null
+    private var lastCompletedAutoFp: PageFingerprint? = null
+    private var lastCompletedAutoQuestionNorm: String = ""
+    private var currentAutoPageFp: PageFingerprint? = null
+    private var currentAutoQuestionNorm: String = ""
+    private var currentAutoFrameDiff: FrameDiff? = null
+    private var expectingAutoPageTurn = false
     private var autoConsecutiveErrors = 0
     private var pendingAutoResumeAction: (() -> Unit)? = null
 
@@ -1201,7 +1206,12 @@ class FloatingQuizService : Service() {
         isAutoPilotPaused = false
         autoPilotRunId += 1
         autoQuestionsCompleted = 0
-        lastAutoFrameSig = null
+        lastCompletedAutoFp = null
+        lastCompletedAutoQuestionNorm = ""
+        currentAutoPageFp = null
+        currentAutoQuestionNorm = ""
+        currentAutoFrameDiff = null
+        expectingAutoPageTurn = false
         autoConsecutiveErrors = 0
         pendingAutoResumeAction = null
 
@@ -1213,7 +1223,7 @@ class FloatingQuizService : Service() {
         val runId = autoPilotRunId
         updateAutoPilotBar("🤖 全自动启动 · 准备第 1 题…")
         mainHandler.postDelayed({
-            runAutoPilotCycle(runId, retryDupOnce = true)
+            runAutoPilotCycle(runId, dupRetriesLeft = 0)
         }, 350L)
     }
 
@@ -1275,10 +1285,10 @@ class FloatingQuizService : Service() {
         tvAutoPilotStatus?.text = text
     }
 
-    private fun runAutoPilotCycle(runId: Int, retryDupOnce: Boolean) {
+    private fun runAutoPilotCycle(runId: Int, dupRetriesLeft: Int) {
         if (!isAutoPilotRunning || runId != autoPilotRunId) return
         if (isAutoPilotPaused) {
-            pendingAutoResumeAction = { runAutoPilotCycle(runId, retryDupOnce) }
+            pendingAutoResumeAction = { runAutoPilotCycle(runId, dupRetriesLeft) }
             return
         }
         if (autoQuestionsCompleted >= prefs.autoMaxQuestions) {
@@ -1287,10 +1297,9 @@ class FloatingQuizService : Service() {
         }
 
         val qNum = autoQuestionsCompleted + 1
-        updateAutoPilotBar("🤖 第 $qNum 题 · 正在截屏…")
         updateBubble(BubbleMode.BUSY, "…")
 
-        // Hide ALL overlays cleanly for clean frame capture
+        // Hide ALL overlays cleanly without mutating bar text 1ms before hide
         captureManager.beginCleanCaptureWindow()
         rootView?.visibility = View.INVISIBLE
         autoPilotBarView?.visibility = View.INVISIBLE
@@ -1307,24 +1316,36 @@ class FloatingQuizService : Service() {
                     if (autoConsecutiveErrors >= 2) {
                         stopAutoPilot("连续截屏失败，全自动已停止", restoreOverlays = true)
                     } else {
-                        mainHandler.postDelayed({ runAutoPilotCycle(runId, retryDupOnce) }, 1000L)
+                        mainHandler.postDelayed({ runAutoPilotCycle(runId, dupRetriesLeft) }, 1000L)
                     }
                     return@finishCaptureFrame
                 }
 
-                // Anti-loop duplicate screen guard after clicking Next
-                val prevSig = lastAutoFrameSig
-                if (prevSig != null && ScreenCaptureManager.isDuplicateFrame(prevSig, frame.centerSignature)) {
-                    if (retryDupOnce) {
-                        updateAutoPilotBar("🤖 等待页面翻页…")
-                        mainHandler.postDelayed({ runAutoPilotCycle(runId, retryDupOnce = false) }, 1200L)
-                    } else {
-                        stopAutoPilot("画面未翻页（可能已到末题），全自动已停止", restoreOverlays = true)
+                // Anti-loop page-turn guard: only check right after we actually clicked Next
+                val prevFp = lastCompletedAutoFp
+                if (expectingAutoPageTurn && prefs.autoStopOnSamePage && prevFp != null) {
+                    val diff = PageChangeDetector.computeDiff(prevFp, frame.fingerprint)
+                    currentAutoFrameDiff = diff
+                    if (PageChangeDetector.isSameQuizPage(diff)) {
+                        if (dupRetriesLeft > 0) {
+                            val attemptNo = (AUTO_PAGE_TURN_RETRIES - dupRetriesLeft) + 1
+                            val waitMs = if (dupRetriesLeft >= 2) 1000L else 1500L
+                            updateAutoPilotBar("🤖 等待翻页 ($attemptNo/$AUTO_PAGE_TURN_RETRIES)…")
+                            mainHandler.postDelayed(
+                                { runAutoPilotCycle(runId, dupRetriesLeft = dupRetriesLeft - 1) },
+                                waitMs
+                            )
+                        } else {
+                            val pct = String.format(Locale.US, "%.1f%%", diff.changedPixelRatio * 100.0)
+                            stopAutoPilot("画面未翻页（变化 $pct，可能已到末题），全自动已停止", restoreOverlays = true)
+                        }
+                        return@finishCaptureFrame
                     }
-                    return@finishCaptureFrame
+                } else {
+                    currentAutoFrameDiff = null
                 }
 
-                lastAutoFrameSig = frame.centerSignature
+                currentAutoPageFp = frame.fingerprint
                 lastCapturedImgWidth = frame.jpegWidth
                 lastCapturedImgHeight = frame.jpegHeight
 
@@ -1357,16 +1378,30 @@ class FloatingQuizService : Service() {
                         if (autoConsecutiveErrors >= 2) {
                             stopAutoPilot("连续识别失败（$errMsg），全自动已停止", restoreOverlays = true)
                         } else {
+                            // Retrying the same question after a transient network error is NOT a page-turn failure
+                            expectingAutoPageTurn = false
                             updateAutoPilotBar("🤖 重试第 $qNum 题…")
-                            mainHandler.postDelayed({ runAutoPilotCycle(runId, retryDupOnce = false) }, 1500L)
+                            mainHandler.postDelayed({ runAutoPilotCycle(runId, dupRetriesLeft = 0) }, 1500L)
                         }
                     }
                 )
             }
-        }, 160L)
+        }, 180L)
     }
 
     private fun handleAutoPilotResult(runId: Int, qNum: Int, result: SolveResult) {
+        if (expectingAutoPageTurn && prefs.autoStopOnSamePage &&
+            PageChangeDetector.isLikelySameQuestion(
+                lastCompletedAutoQuestionNorm,
+                result.question,
+                currentAutoFrameDiff
+            )
+        ) {
+            stopAutoPilot("检测到仍停留在同一题（可能已到末题），全自动已停止", restoreOverlays = true)
+            return
+        }
+        currentAutoQuestionNorm = PageChangeDetector.normalizeQuestion(result.question)
+
         val plan = result.autoClick
         if (plan == null || !plan.canContinue || plan.options.isEmpty()) {
             val note = plan?.note?.takeIf { it.isNotBlank() } ?: "本题无有效可点击选项"
@@ -1426,9 +1461,12 @@ class FloatingQuizService : Service() {
                 return
             }
             val settleMs = prefs.sampleDelayMs(prefs.autoPostNextSettleMinMs, prefs.autoPostNextSettleMaxMs)
+            lastCompletedAutoFp = currentAutoPageFp
+            lastCompletedAutoQuestionNorm = currentAutoQuestionNorm
+            expectingAutoPageTurn = true
             updateAutoPilotBar(String.format(Locale.US, "🤖 第 %d 题完成 · %.1fs 后下一题", qNum, settleMs / 1000.0))
             mainHandler.postDelayed({
-                runAutoPilotCycle(runId, retryDupOnce = true)
+                runAutoPilotCycle(runId, dupRetriesLeft = AUTO_PAGE_TURN_RETRIES)
             }, settleMs)
             return
         }
@@ -1581,7 +1619,12 @@ class FloatingQuizService : Service() {
         isAutoPilotPaused = false
         autoPilotRunId += 1
         pendingAutoResumeAction = null
-        lastAutoFrameSig = null
+        lastCompletedAutoFp = null
+        lastCompletedAutoQuestionNorm = ""
+        currentAutoPageFp = null
+        currentAutoQuestionNorm = ""
+        currentAutoFrameDiff = null
+        expectingAutoPageTurn = false
         if (wasRunning) {
             solveJob?.cancel()
             cancelAllNetwork()
@@ -1624,7 +1667,7 @@ class FloatingQuizService : Service() {
         scrollCaptureRunId += 1
         val runId = scrollCaptureRunId
         scrollPages.clear()
-        scrollLastSignature = null
+        scrollLastFingerprint = null
         scrollIsFollowup = effFollowup
         scrollFollowupText = followupText
         scrollPreserveCollapsed = preserveCollapsed
@@ -1759,8 +1802,8 @@ class FloatingQuizService : Service() {
                     return@finishCaptureFrame
                 }
 
-                val prevSig = scrollLastSignature
-                if (prevSig != null && ScreenCaptureManager.isDuplicateFrame(prevSig, frame.centerSignature)) {
+                val prevFp = scrollLastFingerprint
+                if (prevFp != null && PageChangeDetector.isScrollAtBottom(prevFp, frame.fingerprint)) {
                     Toast.makeText(
                         this,
                         "已到达页面底部，共截取 ${scrollPages.size} 页",
@@ -1771,7 +1814,7 @@ class FloatingQuizService : Service() {
                 }
 
                 scrollPages.add(frame.jpegBytes)
-                scrollLastSignature = frame.centerSignature
+                scrollLastFingerprint = frame.fingerprint
                 val count = scrollPages.size
 
                 if (scrollStopRequested || count >= scrollMaxPagesCurrent) {
@@ -1823,7 +1866,7 @@ class FloatingQuizService : Service() {
                 }
 
                 scrollPages.add(frame.jpegBytes)
-                scrollLastSignature = frame.centerSignature
+                scrollLastFingerprint = frame.fingerprint
                 val count = scrollPages.size
                 updateScrollBarText("已截 $count/$scrollMaxPagesCurrent 页")
 
@@ -1915,7 +1958,7 @@ class FloatingQuizService : Service() {
         scrollStopRequested = false
         scrollBusyFrame = false
         scrollPages.clear()
-        scrollLastSignature = null
+        scrollLastFingerprint = null
         detachScrollCaptureBar()
         if (restoreOverlays) {
             rootView?.visibility = View.VISIBLE
@@ -2344,6 +2387,7 @@ class FloatingQuizService : Service() {
 
         private const val CHANNEL_ID = "snapquiz_overlay_channel"
         private const val NOTIF_ID = 1001
+        private const val AUTO_PAGE_TURN_RETRIES = 2
 
         @Volatile
         var isRunning: Boolean = false

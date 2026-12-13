@@ -208,6 +208,10 @@ class Prefs(context: Context) {
         get() = sp.getInt(KEY_AUTO_MAX_QUESTIONS, 30).coerceIn(5, 200)
         set(value) = sp.edit().putInt(KEY_AUTO_MAX_QUESTIONS, value.coerceIn(5, 200)).apply()
 
+    var autoStopOnSamePage: Boolean
+        get() = sp.getBoolean(KEY_AUTO_STOP_ON_SAME_PAGE, true)
+        set(value) = sp.edit().putBoolean(KEY_AUTO_STOP_ON_SAME_PAGE, value).apply()
+
     fun sampleDelayMs(minMs: Long, maxMs: Long): Long {
         if (maxMs <= minMs) return minMs
         return Random.nextLong(minMs, maxMs + 1L)
@@ -278,6 +282,7 @@ class Prefs(context: Context) {
         private const val KEY_AUTO_SETTLE_MIN_MS = "auto_settle_min_ms"
         private const val KEY_AUTO_SETTLE_MAX_MS = "auto_settle_max_ms"
         private const val KEY_AUTO_MAX_QUESTIONS = "auto_max_questions"
+        private const val KEY_AUTO_STOP_ON_SAME_PAGE = "auto_stop_on_same_page"
         private const val KEY_MODELS_CACHE = "models_cache_json"
 
         val DEFAULT_MODELS = listOf(

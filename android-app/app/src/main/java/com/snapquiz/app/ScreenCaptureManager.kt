@@ -17,23 +17,25 @@ import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import java.io.ByteArrayOutputStream
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 data class CapturedFrame(
     val jpegBytes: ByteArray,
-    val centerSignature: ByteArray,
+    val fingerprint: PageFingerprint,
     val jpegWidth: Int = 0,
     val jpegHeight: Int = 0
 )
 
 /**
  * Maintains a SINGLE long-lived MediaProjection + VirtualDisplay + ImageReader session.
- * Complies with Android 14/15/16 single-use MediaProjection token requirements:
- * - Registers MediaProjection.Callback BEFORE createVirtualDisplay().
- * - Never calls getMediaProjection() or createVirtualDisplay() twice per grant.
- * - Handles resize via virtualDisplay.resize() + swapping ImageReader surface.
+ *
+ * Threading design (v1.4.1):
+ * - [captureThread] / [captureHandler]: dedicated EXCLUSIVELY to ImageReader frame ingestion
+ *   and MediaProjection callbacks. Never sleeps or performs heavy JPEG encoding.
+ * - [encodeThread] / [encodeHandler]: waits for fresh post-hide frames via monotonic
+ *   [latestFrameSeq], computes [PageFingerprint], and encodes resized JPEGs without ever
+ *   starving [ImageReader.OnImageAvailableListener].
  */
 class ScreenCaptureManager(
     private val context: Context,
@@ -42,6 +44,8 @@ class ScreenCaptureManager(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val captureThread = HandlerThread("SnapQuizCapture").apply { start() }
     private val captureHandler = Handler(captureThread.looper)
+    private val encodeThread = HandlerThread("SnapQuizEncode").apply { start() }
+    private val encodeHandler = Handler(encodeThread.looper)
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -52,9 +56,10 @@ class ScreenCaptureManager(
     private var densityDpi: Int = 320
 
     private val lock = Any()
-    private var inCleanWindow = false
-    private var cleanWindowBitmap: Bitmap? = null
-    private var fallbackBitmap: Bitmap? = null
+    private var latestBitmap: Bitmap? = null
+    private var latestFrameSeq: Long = 0L
+    private var cleanWindowStartSeq: Long = 0L
+
     @Volatile
     private var active = false
 
@@ -108,20 +113,17 @@ class ScreenCaptureManager(
     }
 
     /**
-     * Call immediately BEFORE hiding the floating overlay so subsequent compositor frames
-     * (without the overlay) are captured into [cleanWindowBitmap].
+     * Call immediately BEFORE hiding the floating overlay so [takeCapturedOrWait]
+     * waits for a compositor frame with [latestFrameSeq] strictly newer than before hiding.
      */
     fun beginCleanCaptureWindow() {
         synchronized(lock) {
-            cleanWindowBitmap?.recycle()
-            cleanWindowBitmap = null
-            inCleanWindow = true
+            cleanWindowStartSeq = latestFrameSeq
         }
     }
 
     /**
      * Collects the cleanest post-hide frame and encodes it as a resized JPEG (<= 1600px max edge).
-     * Must be called after waiting ~160ms with the overlay invisible.
      */
     fun finishCaptureAsJpeg(
         maxEdgePx: Int = 1600,
@@ -134,24 +136,24 @@ class ScreenCaptureManager(
     }
 
     /**
-     * Collects the cleanest post-hide frame along with a compact 32x32 center-strip luma
-     * signature for bottom-of-page duplicate detection during scrolling capture.
+     * Collects the cleanest post-hide frame along with a 96x160 area-averaged [PageFingerprint]
+     * for accurate page-turn and bottom-of-page detection.
      */
     fun finishCaptureFrame(
         maxEdgePx: Int = 1600,
         jpegQuality: Int = 82,
         onResult: (CapturedFrame?) -> Unit
     ) {
-        captureHandler.post {
-            val picked = takeCapturedOrWait(extraWaitMs = 300L)
+        encodeHandler.post {
+            val picked = takeCapturedOrWait(extraWaitMs = 350L)
             if (picked == null) {
                 mainHandler.post { onResult(null) }
                 return@post
             }
             val frame = try {
-                val sig = computeCenterSignature(picked)
+                val fp = PageChangeDetector.extractFingerprint(picked)
                 val (jpeg, jw, jh) = encodeScaledJpegWithDims(picked, maxEdgePx, jpegQuality)
-                CapturedFrame(jpegBytes = jpeg, centerSignature = sig, jpegWidth = jw, jpegHeight = jh)
+                CapturedFrame(jpegBytes = jpeg, fingerprint = fp, jpegWidth = jw, jpegHeight = jh)
             } catch (_: Throwable) {
                 null
             } finally {
@@ -161,63 +163,31 @@ class ScreenCaptureManager(
         }
     }
 
-    /**
-     * Samples a 32x32 grayscale grid from the middle region (x: 15%-85%, y: 28%-72%),
-     * avoiding top status-bar clocks and bottom sticky navigation bars.
-     */
-    private fun computeCenterSignature(src: Bitmap): ByteArray {
-        val grid = 32
-        val out = ByteArray(grid * grid)
-        val w = src.width
-        val h = src.height
-        val x0 = (w * 0.15f).toInt().coerceIn(0, (w - 1).coerceAtLeast(0))
-        val x1 = (w * 0.85f).toInt().coerceIn(x0 + 1, w)
-        val y0 = (h * 0.28f).toInt().coerceIn(0, (h - 1).coerceAtLeast(0))
-        val y1 = (h * 0.72f).toInt().coerceIn(y0 + 1, h)
-        val spanX = (x1 - x0).coerceAtLeast(1)
-        val spanY = (y1 - y0).coerceAtLeast(1)
-
-        var idx = 0
-        for (gy in 0 until grid) {
-            val py = (y0 + (gy * spanY) / grid).coerceIn(0, h - 1)
-            for (gx in 0 until grid) {
-                val px = (x0 + (gx * spanX) / grid).coerceIn(0, w - 1)
-                val c = src.getPixel(px, py)
-                val r = (c shr 16) and 0xFF
-                val g = (c shr 8) and 0xFF
-                val b = c and 0xFF
-                val luma = (r * 30 + g * 59 + b * 11) / 100
-                out[idx++] = luma.toByte()
-            }
-        }
-        return out
-    }
-
     private fun takeCapturedOrWait(extraWaitMs: Long): Bitmap? {
         val deadline = System.currentTimeMillis() + extraWaitMs
         while (true) {
             synchronized(lock) {
-                val bmp = cleanWindowBitmap
-                if (bmp != null && !bmp.isRecycled) {
-                    cleanWindowBitmap = null
-                    inCleanWindow = false
-                    return bmp
+                val bmp = latestBitmap
+                if (bmp != null && !bmp.isRecycled && latestFrameSeq > cleanWindowStartSeq) {
+                    return bmp.copy(Bitmap.Config.ARGB_8888, false)
                 }
             }
             if (System.currentTimeMillis() >= deadline) break
             try {
-                Thread.sleep(25L)
+                Thread.sleep(20L)
             } catch (_: InterruptedException) {
                 break
             }
         }
+        // Static screen fallback (e.g. Android 14+ single-app capture where hiding our overlay
+        // does not emit a new frame from the projected app): still guaranteed to be the latest frame.
         synchronized(lock) {
-            inCleanWindow = false
-            val fb = fallbackBitmap
-            if (fb != null && !fb.isRecycled) {
-                return fb.copy(Bitmap.Config.ARGB_8888, false)
+            val bmp = latestBitmap
+            return if (bmp != null && !bmp.isRecycled) {
+                bmp.copy(Bitmap.Config.ARGB_8888, false)
+            } else {
+                null
             }
-            return null
         }
     }
 
@@ -233,14 +203,9 @@ class ScreenCaptureManager(
                 try {
                     val bmp = imageToBitmap(img) ?: return@setOnImageAvailableListener
                     synchronized(lock) {
-                        if (inCleanWindow) {
-                            cleanWindowBitmap?.recycle()
-                            cleanWindowBitmap = bmp
-                        } else {
-                            // Keep one fallback frame in case single-app capture is completely static
-                            fallbackBitmap?.recycle()
-                            fallbackBitmap = bmp
-                        }
+                        latestBitmap?.recycle()
+                        latestBitmap = bmp
+                        latestFrameSeq += 1L
                     }
                 } finally {
                     try {
@@ -332,11 +297,10 @@ class ScreenCaptureManager(
 
     private fun releaseResources() {
         synchronized(lock) {
-            inCleanWindow = false
-            cleanWindowBitmap?.recycle()
-            cleanWindowBitmap = null
-            fallbackBitmap?.recycle()
-            fallbackBitmap = null
+            latestBitmap?.recycle()
+            latestBitmap = null
+            latestFrameSeq = 0L
+            cleanWindowStartSeq = 0L
         }
         try {
             virtualDisplay?.release()
@@ -363,24 +327,7 @@ class ScreenCaptureManager(
 
     fun destroy() {
         stop()
+        encodeThread.quitSafely()
         captureThread.quitSafely()
-    }
-
-    companion object {
-        /**
-         * Returns true when the center region of two consecutive frames is practically identical,
-         * indicating that the scrollable container has reached the bottom (or is non-scrollable).
-         */
-        fun isDuplicateFrame(prevSig: ByteArray, currSig: ByteArray): Boolean {
-            if (prevSig.isEmpty() || prevSig.size != currSig.size) return false
-            var sumDiff = 0L
-            for (i in prevSig.indices) {
-                val a = prevSig[i].toInt() and 0xFF
-                val b = currSig[i].toInt() and 0xFF
-                sumDiff += abs(a - b)
-            }
-            val meanAbsDiff = sumDiff.toDouble() / prevSig.size.toDouble()
-            return meanAbsDiff < 3.5
-        }
     }
 }
