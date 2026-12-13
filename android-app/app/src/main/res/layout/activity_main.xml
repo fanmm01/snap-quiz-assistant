@@ -788,7 +788,30 @@
                 android:layout_marginTop="4dp"
                 android:buttonTint="#10B981"
                 android:checked="true"
-                android:text="遇拒答/失败自动切换提供商（Gemini ↔ Codex → Claude → 自定义）"
+                android:text="遇拒答/额度不足自动切换提供商（Gemini ↔ Codex → Claude(AGY) → 自定义）"
+                android:textColor="#CBD5E1"
+                android:textSize="12sp" />
+
+            <CheckBox
+                android:id="@+id/cbAutoReturnAfterRefusal"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="20dp"
+                android:layout_marginTop="2dp"
+                android:buttonTint="#F59E0B"
+                android:checked="false"
+                android:text="仅因拒答切换时，下一题自动回归原模型（额度/报错仍延续新提供商）"
+                android:textColor="#94A3B8"
+                android:textSize="11.5sp" />
+
+            <CheckBox
+                android:id="@+id/cbAutoScrollCapture"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:buttonTint="#38BDF8"
+                android:checked="true"
+                android:text="全自动模式自动滚屏截全图（适配长题干/跨屏选项，短题自动单页止停）"
                 android:textColor="#CBD5E1"
                 android:textSize="12sp" />
         </LinearLayout>

@@ -165,6 +165,28 @@ class ScreenCaptureManager(
     }
 
     /**
+     * Lightweight post-hide capture extracting ONLY a 96x160 [PageFingerprint] (no JPEG encoding),
+     * used for fast vertical scroll calibration in Full-Auto multi-page mode.
+     */
+    fun finishCaptureFingerprint(onResult: (PageFingerprint?) -> Unit) {
+        encodeHandler.post {
+            val picked = takeCapturedOrWait(extraWaitMs = 350L)
+            if (picked == null) {
+                mainHandler.post { onResult(null) }
+                return@post
+            }
+            val fp = try {
+                PageChangeDetector.extractFingerprint(picked)
+            } catch (_: Throwable) {
+                null
+            } finally {
+                picked.recycle()
+            }
+            mainHandler.post { onResult(fp) }
+        }
+    }
+
+    /**
      * Collects the cleanest post-hide frame as an unscaled full-resolution Bitmap
      * for interactive region cropping. Caller owns recycling the returned Bitmap.
      */

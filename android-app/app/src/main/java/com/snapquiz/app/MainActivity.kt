@@ -75,6 +75,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvAutoMaxQ: TextView
     private lateinit var cbAutoStopOnSamePage: CheckBox
     private lateinit var cbAutoFallbackProvider: CheckBox
+    private lateinit var cbAutoReturnAfterRefusal: CheckBox
+    private lateinit var cbAutoScrollCapture: CheckBox
     private lateinit var etBridgeGroup: EditText
     private lateinit var rgBridgeMode: RadioGroup
     private lateinit var rbModeAppend: RadioButton
@@ -159,6 +161,8 @@ class MainActivity : AppCompatActivity() {
         tvAutoMaxQ = findViewById(R.id.tvAutoMaxQ)
         cbAutoStopOnSamePage = findViewById(R.id.cbAutoStopOnSamePage)
         cbAutoFallbackProvider = findViewById(R.id.cbAutoFallbackProvider)
+        cbAutoReturnAfterRefusal = findViewById(R.id.cbAutoReturnAfterRefusal)
+        cbAutoScrollCapture = findViewById(R.id.cbAutoScrollCapture)
         etBridgeGroup = findViewById(R.id.etBridgeGroup)
         rgBridgeMode = findViewById(R.id.rgBridgeMode)
         rbModeAppend = findViewById(R.id.rbModeAppend)
@@ -429,8 +433,20 @@ class MainActivity : AppCompatActivity() {
             prefs.autoStopOnSamePage = isChecked
         }
         cbAutoFallbackProvider.isChecked = prefs.autoFallbackProvider
+        cbAutoReturnAfterRefusal.isChecked = prefs.autoReturnAfterRefusal
+        cbAutoReturnAfterRefusal.isEnabled = prefs.autoFallbackProvider
+        cbAutoReturnAfterRefusal.alpha = if (prefs.autoFallbackProvider) 1.0f else 0.45f
         cbAutoFallbackProvider.setOnCheckedChangeListener { _, isChecked ->
             prefs.autoFallbackProvider = isChecked
+            cbAutoReturnAfterRefusal.isEnabled = isChecked
+            cbAutoReturnAfterRefusal.alpha = if (isChecked) 1.0f else 0.45f
+        }
+        cbAutoReturnAfterRefusal.setOnCheckedChangeListener { _, isChecked ->
+            prefs.autoReturnAfterRefusal = isChecked
+        }
+        cbAutoScrollCapture.isChecked = prefs.autoScrollCapture
+        cbAutoScrollCapture.setOnCheckedChangeListener { _, isChecked ->
+            prefs.autoScrollCapture = isChecked
         }
         refreshAutoDelayLabels()
     }

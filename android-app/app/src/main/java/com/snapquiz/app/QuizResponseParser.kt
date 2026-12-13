@@ -5,7 +5,8 @@ import org.json.JSONObject
 data class TapTarget(
     val label: String,
     val x: Float,
-    val y: Float
+    val y: Float,
+    val page: Int? = null
 )
 
 data class AutoClickPlan(
@@ -40,10 +41,17 @@ object QuizResponseParser {
         val x = obj.optDouble("x", Double.NaN).toFloat()
         val y = obj.optDouble("y", Double.NaN).toFloat()
         if (x.isNaN() || y.isNaN() || x < 0f || y < 0f) return null
+        val page = if (obj.has("page") && !obj.isNull("page")) {
+            val rawP = obj.optInt("page", -1)
+            if (rawP in 0..12) rawP else null
+        } else {
+            null
+        }
         return TapTarget(
             label = obj.optString("label", "").trim().take(32),
             x = x,
-            y = y
+            y = y,
+            page = page
         )
     }
 
@@ -188,14 +196,26 @@ object QuizResponseParser {
             ""
         }
         val autoNote = if (autoClick) {
-            "\n【全自动模式附加输出要求】\n" +
-                "请务必在【解析】结束之后，再追加第四段【自动点击】（参考分辨率 ${screenW}×${screenH}），仅输出一个合法 JSON 对象：\n" +
-                "【自动点击】\n" +
-                """{"coord_space":"norm_1000","options":[{"label":"B","x":500,"y":381}],"confirm_button":null,"next_button":{"label":"下一题","x":743,"y":894},"can_continue":true,"note":""}""" + "\n" +
-                "- coord_space 固定填 \"norm_1000\"：x 为相对图片左边缘千分比(0~1000)，y 为相对顶边缘千分比(0~1000)，精准定位选项与按钮正中心。\n" +
-                "- options：按点击次序给出所有正确选项坐标；非点选题或未识别到题目请填空数组 [] 且 can_continue=false。\n" +
-                "- confirm_button：若页面有独立的确认/提交按钮请给出坐标，否则 null。\n" +
-                "- next_button：页面上「下一题 / Next」按钮中心坐标，若无则 null。\n"
+            if (imageCount > 1) {
+                "\n【全自动模式附加输出要求】\n" +
+                    "请务必在【解析】结束之后，再追加第四段【自动点击】（参考分辨率 ${screenW}×${screenH}），仅输出一个合法 JSON 对象：\n" +
+                    "【自动点击】\n" +
+                    """{"coord_space":"norm_1000","options":[{"label":"B","x":500,"y":381,"page":$imageCount}],"confirm_button":null,"next_button":{"label":"下一题","x":743,"y":894,"page":0},"can_continue":true,"note":""}""" + "\n" +
+                    "- coord_space 固定填 \"norm_1000\"：x、y 为目标中心相对对应那张截屏的千分比(0~1000)，精准定位选项与按钮正中心。\n" +
+                    "- page（多页滚屏必填，0~$imageCount）：图片按从上到下编号 1~$imageCount，当前屏幕停留在第 $imageCount 张；若选项在相邻重叠页均完整可见，务必优先填页码最大（最靠近第 $imageCount 张）的页面与坐标；若按钮为固定顶部/底部栏请填 0。\n" +
+                    "- options：按点击次序给出所有正确选项坐标；非点选题或未识别到题目请填空数组 [] 且 can_continue=false。\n" +
+                    "- confirm_button：若页面有独立的确认/提交按钮请给出坐标，否则 null。\n" +
+                    "- next_button：页面上「下一题 / Next」按钮中心坐标，若无则 null。\n"
+            } else {
+                "\n【全自动模式附加输出要求】\n" +
+                    "请务必在【解析】结束之后，再追加第四段【自动点击】（参考分辨率 ${screenW}×${screenH}），仅输出一个合法 JSON 对象：\n" +
+                    "【自动点击】\n" +
+                    """{"coord_space":"norm_1000","options":[{"label":"B","x":500,"y":381}],"confirm_button":null,"next_button":{"label":"下一题","x":743,"y":894},"can_continue":true,"note":""}""" + "\n" +
+                    "- coord_space 固定填 \"norm_1000\"：x 为相对图片左边缘千分比(0~1000)，y 为相对顶边缘千分比(0~1000)，精准定位选项与按钮正中心。\n" +
+                    "- options：按点击次序给出所有正确选项坐标；非点选题或未识别到题目请填空数组 [] 且 can_continue=false。\n" +
+                    "- confirm_button：若页面有独立的确认/提交按钮请给出坐标，否则 null。\n" +
+                    "- next_button：页面上「下一题 / Next」按钮中心坐标，若无则 null。\n"
+            }
         } else {
             ""
         }

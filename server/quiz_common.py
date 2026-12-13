@@ -184,11 +184,19 @@ def _normalize_tap_target(obj: Any) -> Optional[Dict[str, Any]]:
         return None
     if x < 0 or y < 0:
         return None
-    return {
+    out: Dict[str, Any] = {
         "label": str(obj.get("label") or "").strip()[:32],
         "x": round(x, 1),
         "y": round(y, 1),
     }
+    if "page" in obj and obj["page"] is not None:
+        try:
+            page = int(obj["page"])
+            if 0 <= page <= 12:
+                out["page"] = page
+        except (TypeError, ValueError):
+            pass
+    return out
 
 
 def _normalize_auto_click_dict(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -262,15 +270,33 @@ def parse_auto_click_block(raw_text: str) -> Tuple[str, Optional[Dict[str, Any]]
     return text, None
 
 
-def auto_click_instructions(screen_w: int = 0, screen_h: int = 0) -> str:
+def auto_click_instructions(screen_w: int = 0, screen_h: int = 0, image_count: int = 1) -> str:
     dim_hint = f"（当前手机物理分辨率约 {screen_w}×{screen_h}，请统一输出相对整张截屏宽高的千分比坐标）" if (screen_w > 0 and screen_h > 0) else ""
+    if image_count > 1:
+        example_json = (
+            f'{{"coord_space":"norm_1000","options":[{{"label":"B","x":500,"y":381,"page":{image_count}}}],'
+            f'"confirm_button":null,"next_button":{{"label":"下一题","x":743,"y":894,"page":0}},"can_continue":true,"note":""}}'
+        )
+        page_rule = (
+            f"- page（多页滚屏必填，整数 0~{image_count}）：本次共附带 {image_count} 张从上到下滚动截取的图片（第 1 张为顶部，第 {image_count} 张为底部，当前屏幕正停留在第 {image_count} 张）。\n"
+            f"  * 填写目标所在截屏的页码 1~{image_count}；若同一选项在相邻重叠页均完整可见，务必优先填页码最大（最靠近第 {image_count} 张）的页面及该页坐标，可免回滚直接点击；\n"
+            f"  * 若「下一题 / 确认」属于每页位置固定的顶部/底部悬浮栏，请填 \"page\": 0（全页可见免滚动）。\n"
+        )
+    else:
+        example_json = (
+            '{"coord_space":"norm_1000","options":[{"label":"B","x":500,"y":381}],'
+            '"confirm_button":null,"next_button":{"label":"下一题","x":743,"y":894},"can_continue":true,"note":""}'
+        )
+        page_rule = ""
+
     return (
         "\n【全自动模式附加输出要求】\n"
         f"请务必在【解析】结束之后，再额外追加第四段【自动点击】{dim_hint}，仅输出一个合法 JSON 对象，格式严格如下：\n"
         "【自动点击】\n"
-        '{"coord_space":"norm_1000","options":[{"label":"B","x":500,"y":381}],"confirm_button":null,"next_button":{"label":"下一题","x":743,"y":894},"can_continue":true,"note":""}\n'
+        f"{example_json}\n"
         "字段规则：\n"
-        "- coord_space 固定填 \"norm_1000\"：x 为目标中心相对整张图片左边缘的千分比（0=最左，1000=最右），y 为相对顶边缘的千分比（0=最顶，1000=最底）；请精准定位到选项文字/选项卡片与按钮的正中心。\n"
+        "- coord_space 固定填 \"norm_1000\"：x 为目标中心相对对应那张截屏左边缘的千分比（0=最左，1000=最右），y 为相对顶边缘的千分比（0=最顶，1000=最底）；请精准定位到选项文字/选项卡片与按钮的正中心。\n"
+        f"{page_rule}"
         "- options：按点击次序给出所有需要点击的正确选项（单选 1 项，多选按顺序给全部正确项，判断题给对应对/错按钮）；若非点选题或未识别到有效题目请填空数组 [] 并将 can_continue 设为 false。\n"
         "- confirm_button：若页面上存在需在选完选项后点击的独立「确定/提交/确认」按钮，请填 {\"label\":\"...\",\"x\":...,\"y\":...}，否则填 null。\n"
         "- next_button：页面上「下一题 / Next」按钮中心坐标；若当前为最后一题或无下一题按钮请填 null。\n"
@@ -294,7 +320,7 @@ def answer_instructions(
             f"本次共附带 {image_count} 张按从上到下顺序连续滚动截取的页面图片（相邻页之间可能存在少量首尾重叠区域以及重复的顶部/底部栏）。"
             "请自动去重合并，将全部页面还原为同一道完整题目后再作答。\n"
         )
-    auto_block = auto_click_instructions(screen_w, screen_h) if auto_click else ""
+    auto_block = auto_click_instructions(screen_w, screen_h, image_count=image_count) if auto_click else ""
     return (
         "你的回答既会实时显示在手机悬浮窗中，也会自动归档保存到用户的 logai Bridge 题库文件。\n"
         f"{tool_boundary_instructions(allow_tools)}{multi_page_note}\n"

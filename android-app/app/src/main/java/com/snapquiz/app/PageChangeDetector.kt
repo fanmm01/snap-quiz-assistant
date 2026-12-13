@@ -25,6 +25,12 @@ data class FrameDiff(
     val maxBlockMeanDiff: Double
 )
 
+data class VerticalShiftEstimate(
+    val matched: Boolean,
+    val shiftPx: Float,
+    val meanAbsDiff: Double
+)
+
 object PageChangeDetector {
 
     const val GRID_W = 96
@@ -218,5 +224,120 @@ object PageChangeDetector {
             }
         }
         return (2.0 * overlap.toDouble()) / ((a.length - 1) + (b.length - 1)).toDouble()
+    }
+
+    /**
+     * Estimates vertical scroll drift between a saved page fingerprint [targetFp] and a live
+     * screen fingerprint [currentFp] via 1D sliding SAD alignment over [-48..+48] grid rows
+     * with half-row sub-pixel refinement (typical accuracy <= 3px on 2400px screens).
+     *
+     * Positive [VerticalShiftEstimate.shiftPx] means content in [currentFp] sits LOWER on screen
+     * than in [targetFp], so a tap originally at `py` should be adjusted to `py + shiftPx`.
+     */
+    fun estimateVerticalShift(
+        targetFp: PageFingerprint,
+        currentFp: PageFingerprint,
+        screenH: Int
+    ): VerticalShiftEstimate {
+        if (targetFp.width != currentFp.width || targetFp.height != currentFp.height ||
+            targetFp.luma.size != currentFp.luma.size || targetFp.luma.isEmpty()
+        ) {
+            return VerticalShiftEstimate(matched = false, shiftPx = 0f, meanAbsDiff = 255.0)
+        }
+        val w = targetFp.width
+        val h = targetFp.height
+        val tBytes = targetFp.luma
+        val cBytes = currentFp.luma
+        val margin = 20
+        val maxShift = 48
+
+        fun scoreShift(dy: Int, colStep: Int): Double {
+            val tStart = maxOf(margin, margin - dy)
+            val tEnd = minOf(h - margin, h - margin - dy)
+            if (tEnd - tStart < 24) return 255.0
+            var sum = 0L
+            var cnt = 0
+            for (tr in tStart until tEnd) {
+                val tOff = tr * w
+                val cOff = (tr + dy) * w
+                var x = 0
+                while (x < w) {
+                    val a = tBytes[tOff + x].toInt() and 0xFF
+                    val b = cBytes[cOff + x].toInt() and 0xFF
+                    sum += abs(a - b)
+                    cnt += 1
+                    x += colStep
+                }
+            }
+            return if (cnt > 0) sum.toDouble() / cnt.toDouble() else 255.0
+        }
+
+        fun scoreHalfShift(dyInt: Int): Double {
+            val tStart = maxOf(margin, margin - dyInt)
+            val tEnd = minOf(h - margin, h - margin - dyInt - 1)
+            if (tEnd - tStart < 24) return 255.0
+            var sum = 0L
+            var cnt = 0
+            for (tr in tStart until tEnd) {
+                val tOff = tr * w
+                val c0Off = (tr + dyInt) * w
+                val c1Off = (tr + dyInt + 1) * w
+                for (x in 0 until w) {
+                    val a = tBytes[tOff + x].toInt() and 0xFF
+                    val b0 = cBytes[c0Off + x].toInt() and 0xFF
+                    val b1 = cBytes[c1Off + x].toInt() and 0xFF
+                    val bAvg = (b0 + b1) shr 1
+                    sum += abs(a - bAvg)
+                    cnt += 1
+                }
+            }
+            return if (cnt > 0) sum.toDouble() / cnt.toDouble() else 255.0
+        }
+
+        // Coarse pass (step 2 rows & 2 cols)
+        var bestCoarseDy = 0
+        var bestCoarseScore = Double.MAX_VALUE
+        var dy = -maxShift
+        while (dy <= maxShift) {
+            val s = scoreShift(dy, colStep = 2)
+            if (s < bestCoarseScore - 0.05 || (abs(s - bestCoarseScore) <= 0.05 && abs(dy) < abs(bestCoarseDy))) {
+                bestCoarseScore = s
+                bestCoarseDy = dy
+            }
+            dy += 2
+        }
+
+        // Fine integer pass around bestCoarseDy (step 1 row & all cols)
+        var bestIntDy = bestCoarseDy
+        var bestScore = Double.MAX_VALUE
+        val fineLo = (bestCoarseDy - 2).coerceAtLeast(-maxShift)
+        val fineHi = (bestCoarseDy + 2).coerceAtMost(maxShift)
+        for (fdy in fineLo..fineHi) {
+            val s = scoreShift(fdy, colStep = 1)
+            if (s < bestScore - 0.02 || (abs(s - bestScore) <= 0.02 && abs(fdy) < abs(bestIntDy))) {
+                bestScore = s
+                bestIntDy = fdy
+            }
+        }
+
+        // Half-row sub-pixel refinement (eliminates 0.5-row phase aliasing on high-contrast text)
+        var bestDyFloat = bestIntDy.toFloat()
+        for (halfBase in intArrayOf(bestIntDy - 1, bestIntDy)) {
+            if (halfBase >= -maxShift && halfBase + 1 <= maxShift) {
+                val s = scoreHalfShift(halfBase)
+                if (s < bestScore - 0.02) {
+                    bestScore = s
+                    bestDyFloat = halfBase.toFloat() + 0.5f
+                }
+            }
+        }
+
+        val cropHeightPx = screenH.coerceAtLeast(1).toFloat() * 0.82f
+        val shiftPx = bestDyFloat * (cropHeightPx / h.toFloat())
+        return VerticalShiftEstimate(
+            matched = bestScore < 8.5,
+            shiftPx = shiftPx,
+            meanAbsDiff = bestScore
+        )
     }
 }

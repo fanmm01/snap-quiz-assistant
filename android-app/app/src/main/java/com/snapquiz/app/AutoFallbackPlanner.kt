@@ -3,7 +3,7 @@ package com.snapquiz.app
 enum class ProviderFamily(val key: String, val displayName: String) {
     GEMINI("gemini", "Gemini"),
     CODEX("codex", "Codex"),
-    CLAUDE("claude", "Claude"),
+    CLAUDE("claude", "Claude(AGY)"),
     CUSTOM("custom", "自定义 API")
 }
 
@@ -21,7 +21,8 @@ enum class AutoResultAction {
 
 data class FailureAssessment(
     val action: AutoResultAction,
-    val reason: String
+    val reason: String,
+    val isRefusal: Boolean = false
 )
 
 /**
@@ -97,7 +98,7 @@ object AutoFallbackPlanner {
         return when {
             id.startsWith(ProviderProfile.CUSTOM_PREFIX) -> ProviderFamily.CUSTOM
             id.startsWith("codex:", ignoreCase = true) -> ProviderFamily.CODEX
-            id.startsWith("claude-", ignoreCase = true) -> ProviderFamily.CLAUDE
+            id.contains("claude", ignoreCase = true) -> ProviderFamily.CLAUDE
             else -> ProviderFamily.GEMINI
         }
     }
@@ -120,25 +121,25 @@ object AutoFallbackPlanner {
         val hasValidOptions = plan != null && plan.canContinue && plan.options.isNotEmpty()
         if (hasValidOptions) {
             if (hasRefusalInAnswer) {
-                return FailureAssessment(AutoResultAction.FALLBACK_RETRY, "无法提供该题答案")
+                return FailureAssessment(AutoResultAction.FALLBACK_RETRY, "无法提供该题答案", isRefusal = true)
             }
-            return FailureAssessment(AutoResultAction.PROCEED, "")
+            return FailureAssessment(AutoResultAction.PROCEED, "", isRefusal = false)
         }
 
         if (hasRefusalAnywhere) {
             val note = plan?.note?.trim().orEmpty()
             val reason = if (note.isNotEmpty() && note.length <= 24) note else "无法提供该题答案"
-            return FailureAssessment(AutoResultAction.FALLBACK_RETRY, reason)
+            return FailureAssessment(AutoResultAction.FALLBACK_RETRY, reason, isRefusal = true)
         }
 
         if (hasFinished && !hasUnrecognized) {
             val note = plan?.note?.takeIf { it.isNotBlank() } ?: "已到达考试结算/完成页"
-            return FailureAssessment(AutoResultAction.STOP_FINISHED, note)
+            return FailureAssessment(AutoResultAction.STOP_FINISHED, note, isRefusal = false)
         }
 
         val fallbackReason = plan?.note?.takeIf { it.isNotBlank() }
             ?: if (hasUnrecognized) "未识别到有效题目" else "本题无有效可点击选项"
-        return FailureAssessment(AutoResultAction.FALLBACK_RETRY, fallbackReason)
+        return FailureAssessment(AutoResultAction.FALLBACK_RETRY, fallbackReason, isRefusal = false)
     }
 
     fun buildFallbackChain(

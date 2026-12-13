@@ -44,6 +44,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.hypot
 
 class FloatingQuizService : Service() {
@@ -66,7 +67,8 @@ class FloatingQuizService : Service() {
         val target: TapTarget,
         val delayBeforeMs: Long,
         val showCountdown: Boolean,
-        val isNextButton: Boolean
+        val isNextButton: Boolean,
+        val targetPage: Int = 1
     )
 
     private enum class BubbleMode { IDLE, BUSY, ANSWER_GREEN }
@@ -198,10 +200,13 @@ class FloatingQuizService : Service() {
     private var isAutoPilotPaused = false
     private var autoPilotRunId = 0
     private var autoQuestionsCompleted = 0
+    private var autoPrimaryUnifiedModelId: String = ""
     private var autoActiveUnifiedModelId: String = ""
-    private var lastCompletedAutoFp: PageFingerprint? = null
+    private var lastCompletedAutoFps: List<PageFingerprint> = emptyList()
     private var lastCompletedAutoQuestionNorm: String = ""
-    private var currentAutoPageFp: PageFingerprint? = null
+    private var currentAutoPages: List<CapturedFrame> = emptyList()
+    private var currentAutoDisplayedPage: Int = 1
+    private var currentAutoPageShiftPx: Float = 0f
     private var currentAutoQuestionNorm: String = ""
     private var currentAutoFrameDiff: FrameDiff? = null
     private var expectingAutoPageTurn = false
@@ -1010,6 +1015,7 @@ class FloatingQuizService : Service() {
         if (prefs.selectedUnifiedModelId != opt.id) {
             prefs.selectedUnifiedModelId = opt.id
             if (isAutoPilotRunning) {
+                autoPrimaryUnifiedModelId = opt.id
                 autoActiveUnifiedModelId = opt.id
             }
             refreshModelBadgeAndChips()
@@ -1366,10 +1372,13 @@ class FloatingQuizService : Service() {
         isAutoPilotPaused = false
         autoPilotRunId += 1
         autoQuestionsCompleted = 0
+        autoPrimaryUnifiedModelId = prefs.selectedUnifiedModelId
         autoActiveUnifiedModelId = prefs.selectedUnifiedModelId
-        lastCompletedAutoFp = null
+        lastCompletedAutoFps = emptyList()
         lastCompletedAutoQuestionNorm = ""
-        currentAutoPageFp = null
+        currentAutoPages = emptyList()
+        currentAutoDisplayedPage = 1
+        currentAutoPageShiftPx = 0f
         currentAutoQuestionNorm = ""
         currentAutoFrameDiff = null
         expectingAutoPageTurn = false
@@ -1482,12 +1491,22 @@ class FloatingQuizService : Service() {
                     return@finishCaptureFrame
                 }
 
-                // Anti-loop page-turn guard: only check right after we actually clicked Next
-                val prevFp = lastCompletedAutoFp
-                if (expectingAutoPageTurn && prefs.autoStopOnSamePage && prevFp != null) {
-                    val diff = PageChangeDetector.computeDiff(prevFp, frame.fingerprint)
-                    currentAutoFrameDiff = diff
-                    if (PageChangeDetector.isSameQuizPage(diff)) {
+                // Anti-loop page-turn guard: check against ALL captured pages (top..bottom) of previous question
+                if (expectingAutoPageTurn && prefs.autoStopOnSamePage && lastCompletedAutoFps.isNotEmpty()) {
+                    var bestDiff: FrameDiff? = null
+                    var matchedSame = false
+                    for (prevFp in lastCompletedAutoFps) {
+                        val d = PageChangeDetector.computeDiff(prevFp, frame.fingerprint)
+                        if (bestDiff == null || d.meanAbsDiff < bestDiff.meanAbsDiff) {
+                            bestDiff = d
+                        }
+                        if (PageChangeDetector.isSameQuizPage(d)) {
+                            matchedSame = true
+                            break
+                        }
+                    }
+                    currentAutoFrameDiff = bestDiff
+                    if (matchedSame) {
                         if (dupRetriesLeft > 0) {
                             val attemptNo = (AUTO_PAGE_TURN_RETRIES - dupRetriesLeft) + 1
                             val waitMs = if (dupRetriesLeft >= 2) 1000L else 1500L
@@ -1497,7 +1516,7 @@ class FloatingQuizService : Service() {
                                 waitMs
                             )
                         } else {
-                            val pct = String.format(Locale.US, "%.1f%%", diff.changedPixelRatio * 100.0)
+                            val pct = String.format(Locale.US, "%.1f%%", (bestDiff?.changedPixelRatio ?: 0.0) * 100.0)
                             stopAutoPilot("画面未翻页（变化 $pct，可能已到末题），全自动已停止", restoreOverlays = true)
                         }
                         return@finishCaptureFrame
@@ -1505,10 +1524,6 @@ class FloatingQuizService : Service() {
                 } else {
                     currentAutoFrameDiff = null
                 }
-
-                currentAutoPageFp = frame.fingerprint
-                lastCapturedImgWidth = frame.jpegWidth
-                lastCapturedImgHeight = frame.jpegHeight
 
                 val prevSessionId = currentSessionId
                 currentSessionId = null
@@ -1519,63 +1534,173 @@ class FloatingQuizService : Service() {
                 activeFollowupKindLabel = ""
                 activeFollowupUserText = ""
 
-                val startModelId = autoActiveUnifiedModelId.ifBlank { prefs.selectedUnifiedModelId }
-                val fallbackQueue = if (prefs.autoFallbackProvider) {
-                    ArrayDeque(
-                        AutoFallbackPlanner.buildFallbackChain(
-                            startUnifiedModelId = startModelId,
-                            serverModels = prefs.getModels(),
-                            serverConfigured = prefs.isSelfHostedConfigured(),
-                            customProviders = prefs.getCustomProviders(),
-                            lastFamilyModels = prefs.getLastFamilyModels()
-                        )
-                    )
+                val maxPages = prefs.scrollMaxPages.coerceIn(1, 8)
+                val canAutoScroll = prefs.autoScrollCapture &&
+                    maxPages > 1 &&
+                    SnapQuizScrollService.instance != null
+                if (canAutoScroll) {
+                    val collected = ArrayList<CapturedFrame>(maxPages).apply { add(frame) }
+                    collectAutoScrollPages(runId, qNum, prevSessionId, collected, maxPages)
                 } else {
-                    ArrayDeque()
+                    startAutoPilotSolveWithPages(runId, qNum, prevSessionId, listOf(frame))
                 }
-                val startFamily = AutoFallbackPlanner.classifyFamily(startModelId)
-                val triedTrail = arrayListOf("${startFamily.displayName}(${prefs.activeShortLabelFor(startModelId)})")
-
-                runAutoPilotSolveAttempt(
-                    runId = runId,
-                    qNum = qNum,
-                    jpegBytes = frame.jpegBytes,
-                    closeSessionId = prevSessionId,
-                    targetUnifiedModelId = startModelId,
-                    fallbackQueue = fallbackQueue,
-                    triedTrail = triedTrail
-                )
             }
         }, 180L)
+    }
+
+    private fun collectAutoScrollPages(
+        runId: Int,
+        qNum: Int,
+        prevSessionId: String?,
+        collected: MutableList<CapturedFrame>,
+        maxPages: Int
+    ) {
+        if (!isAutoPilotRunning || runId != autoPilotRunId) return
+        if (isAutoPilotPaused) {
+            pendingAutoResumeAction = {
+                collectAutoScrollPages(runId, qNum, prevSessionId, collected, maxPages)
+            }
+            return
+        }
+        if (collected.size >= maxPages) {
+            startAutoPilotSolveWithPages(runId, qNum, prevSessionId, collected)
+            return
+        }
+        val a11y = SnapQuizScrollService.instance
+        if (a11y == null) {
+            startAutoPilotSolveWithPages(runId, qNum, prevSessionId, collected)
+            return
+        }
+
+        val nextNo = collected.size + 1
+        updateAutoPilotBar("🤖 第 $qNum 题 · 滚屏探测第 $nextNo/$maxPages 页…")
+        a11y.performScrollDown(fraction = 0.50f) { ok ->
+            mainHandler.post {
+                if (!isAutoPilotRunning || runId != autoPilotRunId) return@post
+                if (!ok) {
+                    startAutoPilotSolveWithPages(runId, qNum, prevSessionId, collected)
+                    return@post
+                }
+                mainHandler.postDelayed({
+                    if (!isAutoPilotRunning || runId != autoPilotRunId) return@postDelayed
+                    captureManager.beginCleanCaptureWindow()
+                    rootView?.visibility = View.INVISIBLE
+                    autoPilotBarView?.visibility = View.INVISIBLE
+
+                    mainHandler.postDelayed({
+                        if (!isAutoPilotRunning || runId != autoPilotRunId) return@postDelayed
+                        captureManager.finishCaptureFrame(maxEdgePx = 1600, jpegQuality = 85) { nextFrame ->
+                            if (!isAutoPilotRunning || runId != autoPilotRunId) return@finishCaptureFrame
+                            rootView?.visibility = View.VISIBLE
+                            autoPilotBarView?.visibility = View.VISIBLE
+
+                            if (nextFrame == null || nextFrame.jpegBytes.isEmpty()) {
+                                startAutoPilotSolveWithPages(runId, qNum, prevSessionId, collected)
+                                return@finishCaptureFrame
+                            }
+                            if (PageChangeDetector.isScrollAtBottom(collected.last().fingerprint, nextFrame.fingerprint)) {
+                                // Reached bottom (or 1-screen short question) -> do not duplicate page
+                                startAutoPilotSolveWithPages(runId, qNum, prevSessionId, collected)
+                                return@finishCaptureFrame
+                            }
+                            collected.add(nextFrame)
+                            collectAutoScrollPages(runId, qNum, prevSessionId, collected, maxPages)
+                        }
+                    }, 180L)
+                }, 460L)
+            }
+        }
+    }
+
+    private fun startAutoPilotSolveWithPages(
+        runId: Int,
+        qNum: Int,
+        prevSessionId: String?,
+        pages: List<CapturedFrame>
+    ) {
+        if (!isAutoPilotRunning || runId != autoPilotRunId) return
+        if (isAutoPilotPaused) {
+            pendingAutoResumeAction = {
+                startAutoPilotSolveWithPages(runId, qNum, prevSessionId, pages)
+            }
+            return
+        }
+        val safePages = pages.ifEmpty { return }
+        currentAutoPages = safePages
+        currentAutoDisplayedPage = safePages.size
+        currentAutoPageShiftPx = 0f
+        lastCapturedImgWidth = safePages.last().jpegWidth
+        lastCapturedImgHeight = safePages.last().jpegHeight
+
+        val startModelId = autoActiveUnifiedModelId.ifBlank { prefs.selectedUnifiedModelId }
+        if (autoPrimaryUnifiedModelId.isBlank()) {
+            autoPrimaryUnifiedModelId = startModelId
+        }
+        val fallbackQueue = if (prefs.autoFallbackProvider) {
+            ArrayDeque(
+                AutoFallbackPlanner.buildFallbackChain(
+                    startUnifiedModelId = startModelId,
+                    serverModels = prefs.getModels(),
+                    serverConfigured = prefs.isSelfHostedConfigured(),
+                    customProviders = prefs.getCustomProviders(),
+                    lastFamilyModels = prefs.getLastFamilyModels()
+                )
+            )
+        } else {
+            ArrayDeque()
+        }
+        val startFamily = AutoFallbackPlanner.classifyFamily(startModelId)
+        val triedTrail = arrayListOf("${startFamily.displayName}(${prefs.activeShortLabelFor(startModelId)})")
+        val jpegPages = safePages.map { it.jpegBytes }
+
+        runAutoPilotSolveAttempt(
+            runId = runId,
+            qNum = qNum,
+            jpegPages = jpegPages,
+            closeSessionId = prevSessionId,
+            targetUnifiedModelId = startModelId,
+            fallbackQueue = fallbackQueue,
+            triedTrail = triedTrail,
+            primaryFailedByRefusal = false
+        )
     }
 
     private fun runAutoPilotSolveAttempt(
         runId: Int,
         qNum: Int,
-        jpegBytes: ByteArray,
+        jpegPages: List<ByteArray>,
         closeSessionId: String?,
         targetUnifiedModelId: String,
         fallbackQueue: ArrayDeque<FallbackCandidate>,
-        triedTrail: MutableList<String>
+        triedTrail: MutableList<String>,
+        primaryFailedByRefusal: Boolean
     ) {
         if (!isAutoPilotRunning || runId != autoPilotRunId) return
         if (isAutoPilotPaused) {
             pendingAutoResumeAction = {
                 runAutoPilotSolveAttempt(
-                    runId, qNum, jpegBytes, closeSessionId, targetUnifiedModelId, fallbackQueue, triedTrail
+                    runId,
+                    qNum,
+                    jpegPages,
+                    closeSessionId,
+                    targetUnifiedModelId,
+                    fallbackQueue,
+                    triedTrail,
+                    primaryFailedByRefusal
                 )
             }
             return
         }
 
         val modelShort = prefs.activeShortLabelFor(targetUnifiedModelId)
-        updateAutoPilotBar("🤖 第 $qNum 题 [$modelShort] · AI 解题中…")
+        val pageBadge = if (jpegPages.size > 1) "·${jpegPages.size}页" else ""
+        updateAutoPilotBar("🤖 第 $qNum 题 [$modelShort$pageBadge] · AI 解题中…")
         executeSolveRequest(
-            jpegPages = listOf(jpegBytes),
+            jpegPages = jpegPages,
             sessionId = null,
             followupText = null,
             closeSessionId = closeSessionId,
-            initialStatus = "全自动第 $qNum 题 [$modelShort] 分析中…",
+            initialStatus = "全自动第 $qNum 题 [$modelShort$pageBadge] 分析中…",
             preserveCollapsed = true,
             autoClick = true,
             overrideUnifiedModelId = targetUnifiedModelId,
@@ -1600,13 +1725,32 @@ class FloatingQuizService : Service() {
                 when (assessment.action) {
                     AutoResultAction.PROCEED -> {
                         autoConsecutiveErrors = 0
-                        // Sticky continuation: keep using the provider that succeeded for subsequent questions
-                        autoActiveUnifiedModelId = targetUnifiedModelId
-                        if (prefs.selectedUnifiedModelId != targetUnifiedModelId) {
-                            prefs.selectedUnifiedModelId = targetUnifiedModelId
+                        handleSolveDone(result, isAutoMode = true, usedUnifiedModelId = targetUnifiedModelId)
+
+                        val didSwitchModel = autoPrimaryUnifiedModelId.isNotBlank() &&
+                            targetUnifiedModelId != autoPrimaryUnifiedModelId
+                        if (didSwitchModel && primaryFailedByRefusal && prefs.autoReturnAfterRefusal) {
+                            // Refusal-only rescue: return to primary model on the next question
+                            autoActiveUnifiedModelId = autoPrimaryUnifiedModelId
+                            if (prefs.selectedUnifiedModelId != autoPrimaryUnifiedModelId) {
+                                prefs.selectedUnifiedModelId = autoPrimaryUnifiedModelId
+                            }
+                            refreshModelBadgeAndChips()
+                            val primaryShort = prefs.activeShortLabelFor(autoPrimaryUnifiedModelId)
+                            Toast.makeText(
+                                this,
+                                "本题由 $modelShort 救场，下题自动回归 $primaryShort",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            // Sticky continuation: keep using the provider that succeeded
+                            autoPrimaryUnifiedModelId = targetUnifiedModelId
+                            autoActiveUnifiedModelId = targetUnifiedModelId
+                            if (prefs.selectedUnifiedModelId != targetUnifiedModelId) {
+                                prefs.selectedUnifiedModelId = targetUnifiedModelId
+                            }
                             refreshModelBadgeAndChips()
                         }
-                        handleSolveDone(result, isAutoMode = true, usedUnifiedModelId = targetUnifiedModelId)
                         handleAutoPilotResult(runId, qNum, result)
                     }
                     AutoResultAction.STOP_FINISHED -> {
@@ -1614,15 +1758,21 @@ class FloatingQuizService : Service() {
                         stopAutoPilot("${assessment.reason}，全自动已结束", restoreOverlays = true)
                     }
                     AutoResultAction.FALLBACK_RETRY -> {
+                        val nextPrimaryRefusal = if (triedTrail.size == 1) {
+                            assessment.isRefusal
+                        } else {
+                            primaryFailedByRefusal
+                        }
                         tryAutoFallbackOrStop(
                             runId = runId,
                             qNum = qNum,
-                            jpegBytes = jpegBytes,
+                            jpegPages = jpegPages,
                             failedModelId = targetUnifiedModelId,
                             reason = assessment.reason,
                             fallbackQueue = fallbackQueue,
                             triedTrail = triedTrail,
-                            lastResult = result
+                            lastResult = result,
+                            primaryFailedByRefusal = nextPrimaryRefusal
                         )
                     }
                 }
@@ -1630,20 +1780,27 @@ class FloatingQuizService : Service() {
             onAutoError = { errMsg ->
                 if (!isAutoPilotRunning || runId != autoPilotRunId) return@executeSolveRequest
                 if (prefs.autoFallbackProvider && fallbackQueue.isNotEmpty()) {
+                    val nextPrimaryRefusal = if (triedTrail.size == 1) false else primaryFailedByRefusal
                     tryAutoFallbackOrStop(
                         runId = runId,
                         qNum = qNum,
-                        jpegBytes = jpegBytes,
+                        jpegPages = jpegPages,
                         failedModelId = targetUnifiedModelId,
                         reason = errMsg.take(24),
                         fallbackQueue = fallbackQueue,
                         triedTrail = triedTrail,
-                        lastResult = null
+                        lastResult = null,
+                        primaryFailedByRefusal = nextPrimaryRefusal
                     )
                     return@executeSolveRequest
                 }
                 autoConsecutiveErrors += 1
                 if (autoConsecutiveErrors >= 2 || triedTrail.size > 1) {
+                    if (primaryFailedByRefusal && prefs.autoReturnAfterRefusal && autoPrimaryUnifiedModelId.isNotBlank()) {
+                        autoActiveUnifiedModelId = autoPrimaryUnifiedModelId
+                        prefs.selectedUnifiedModelId = autoPrimaryUnifiedModelId
+                        refreshModelBadgeAndChips()
+                    }
                     val trailInfo = if (triedTrail.size > 1) "（已尝试 ${triedTrail.joinToString(" → ")}）" else ""
                     stopAutoPilot("识别失败（$errMsg）$trailInfo，全自动已停止", restoreOverlays = true)
                 } else {
@@ -1659,12 +1816,13 @@ class FloatingQuizService : Service() {
     private fun tryAutoFallbackOrStop(
         runId: Int,
         qNum: Int,
-        jpegBytes: ByteArray,
+        jpegPages: List<ByteArray>,
         failedModelId: String,
         reason: String,
         fallbackQueue: ArrayDeque<FallbackCandidate>,
         triedTrail: MutableList<String>,
-        lastResult: SolveResult?
+        lastResult: SolveResult?,
+        primaryFailedByRefusal: Boolean
     ) {
         if (!isAutoPilotRunning || runId != autoPilotRunId) return
         if (prefs.autoFallbackProvider && fallbackQueue.isNotEmpty()) {
@@ -1672,7 +1830,7 @@ class FloatingQuizService : Service() {
             val failedFam = AutoFallbackPlanner.classifyFamily(failedModelId)
             triedTrail.add(next.displayTag)
 
-            // Guide and update active provider immediately so badge & subsequent questions continue cleanly
+            // Guide and update active provider immediately so badge reflects the live attempt
             autoActiveUnifiedModelId = next.unifiedModelId
             prefs.selectedUnifiedModelId = next.unifiedModelId
             refreshModelBadgeAndChips()
@@ -1689,11 +1847,12 @@ class FloatingQuizService : Service() {
                 runAutoPilotSolveAttempt(
                     runId = runId,
                     qNum = qNum,
-                    jpegBytes = jpegBytes,
+                    jpegPages = jpegPages,
                     closeSessionId = null,
                     targetUnifiedModelId = next.unifiedModelId,
                     fallbackQueue = fallbackQueue,
-                    triedTrail = triedTrail
+                    triedTrail = triedTrail,
+                    primaryFailedByRefusal = primaryFailedByRefusal
                 )
             }, 350L)
             return
@@ -1701,6 +1860,11 @@ class FloatingQuizService : Service() {
 
         if (lastResult != null) {
             handleSolveDone(lastResult, isAutoMode = true, usedUnifiedModelId = failedModelId)
+        }
+        if (primaryFailedByRefusal && prefs.autoReturnAfterRefusal && autoPrimaryUnifiedModelId.isNotBlank()) {
+            autoActiveUnifiedModelId = autoPrimaryUnifiedModelId
+            prefs.selectedUnifiedModelId = autoPrimaryUnifiedModelId
+            refreshModelBadgeAndChips()
         }
         val hasCustom = prefs.getCustomProviders().any { it.enabled && it.apiKey.isNotBlank() }
         val customNote = if (prefs.autoFallbackProvider && !hasCustom) "（未配置自定义 API）" else ""
@@ -1722,24 +1886,70 @@ class FloatingQuizService : Service() {
             return
         }
 
+        val totalPages = currentAutoPages.size.coerceAtLeast(1)
+        val curPage = currentAutoDisplayedPage.coerceIn(1, totalPages)
+
+        fun resolvePage(rawPage: Int?): Int {
+            if (totalPages <= 1) return 1
+            if (rawPage == null) return totalPages
+            if (rawPage == 0) return 0
+            return rawPage.coerceIn(1, totalPages)
+        }
+
+        // Minimize scrolling: tap options on current page (K) and sticky (0) first,
+        // then sweep upward through earlier pages (K-1 .. 1) in descending page order.
+        val orderedOptions = plan.options
+            .mapIndexed { idx, opt -> Triple(idx, opt, resolvePage(opt.page)) }
+            .sortedWith(
+                compareBy<Triple<Int, TapTarget, Int>>(
+                    { (_, _, p) -> if (p == curPage || p == 0) 0 else 1 },
+                    { (_, _, p) -> -p },
+                    { (idx, _, _) -> idx }
+                )
+            )
+
         val queue = ArrayList<ScheduledTap>()
-        plan.options.forEachIndexed { idx, opt ->
+        orderedOptions.forEachIndexed { idx, (_, opt, p) ->
             val delayMs = if (idx == 0) {
                 250L
             } else {
                 prefs.sampleDelayMs(prefs.autoOptionDelayMinMs, prefs.autoOptionDelayMaxMs)
             }
-            queue.add(ScheduledTap(opt, delayMs, showCountdown = idx > 0, isNextButton = false))
+            queue.add(
+                ScheduledTap(
+                    target = opt,
+                    delayBeforeMs = delayMs,
+                    showCountdown = idx > 0,
+                    isNextButton = false,
+                    targetPage = p
+                )
+            )
         }
         plan.confirmButton?.let { confirm ->
             val d = prefs.sampleDelayMs(prefs.autoOptionDelayMinMs, prefs.autoOptionDelayMaxMs)
-            queue.add(ScheduledTap(confirm, d, showCountdown = true, isNextButton = false))
+            queue.add(
+                ScheduledTap(
+                    target = confirm,
+                    delayBeforeMs = d,
+                    showCountdown = true,
+                    isNextButton = false,
+                    targetPage = resolvePage(confirm.page)
+                )
+            )
         }
 
         val hasNext = plan.nextButton != null && (autoQuestionsCompleted + 1) < prefs.autoMaxQuestions
         if (hasNext && plan.nextButton != null) {
             val nextDelayMs = prefs.sampleDelayMs(prefs.autoNextDelayMinMs, prefs.autoNextDelayMaxMs)
-            queue.add(ScheduledTap(plan.nextButton, nextDelayMs, showCountdown = true, isNextButton = true))
+            queue.add(
+                ScheduledTap(
+                    target = plan.nextButton,
+                    delayBeforeMs = nextDelayMs,
+                    showCountdown = true,
+                    isNextButton = true,
+                    targetPage = resolvePage(plan.nextButton.page)
+                )
+            )
         }
 
         executeAutoTapQueue(
@@ -1774,7 +1984,7 @@ class FloatingQuizService : Service() {
                 return
             }
             val settleMs = prefs.sampleDelayMs(prefs.autoPostNextSettleMinMs, prefs.autoPostNextSettleMaxMs)
-            lastCompletedAutoFp = currentAutoPageFp
+            lastCompletedAutoFps = currentAutoPages.map { it.fingerprint }
             lastCompletedAutoQuestionNorm = currentAutoQuestionNorm
             expectingAutoPageTurn = true
             updateAutoPilotBar(String.format(Locale.US, "🤖 第 %d 题完成 · %.1fs 后下一题", qNum, settleMs / 1000.0))
@@ -1801,30 +2011,176 @@ class FloatingQuizService : Service() {
 
             val sw = captureManager.displayWidth
             val sh = captureManager.displayHeight
-            val (px, py) = QuizResponseParser.toScreenPixels(
+            val pageFrame = if (step.targetPage in 1..currentAutoPages.size) {
+                currentAutoPages[step.targetPage - 1]
+            } else {
+                currentAutoPages.lastOrNull()
+            }
+            val imgW = pageFrame?.jpegWidth?.takeIf { it > 0 } ?: lastCapturedImgWidth
+            val imgH = pageFrame?.jpegHeight?.takeIf { it > 0 } ?: lastCapturedImgHeight
+            val (px, rawPy) = QuizResponseParser.toScreenPixels(
                 target = step.target,
                 coordSpace = coordSpace,
                 screenW = sw,
                 screenH = sh,
-                uploadedImgW = lastCapturedImgWidth,
-                uploadedImgH = lastCapturedImgHeight
+                uploadedImgW = imgW,
+                uploadedImgH = imgH
             )
 
-            // Safe-zone check: avoid system status bar, nav bar, and our own control bar
-            if (!isTapInSafeZone(px, py, sw, sh)) {
-                updateAutoPilotBar("⚠ 跳过危险区坐标「$lbl」")
-                executeAutoTapQueue(runId, qNum, coordSpace, queue, index + 1, continueLoopAfter)
-                return@waitWithCountdown
-            }
-
-            updateAutoPilotBar("🤖 第 $qNum 题 · 正在点击「$lbl」")
-            showTapMarker(px, py, lbl)
-            a11y.performTap(px, py) { _ ->
-                mainHandler.post {
-                    executeAutoTapQueue(runId, qNum, coordSpace, queue, index + 1, continueLoopAfter)
+            val performTapAt = { shiftPx: Float ->
+                if (isAutoPilotRunning && runId == autoPilotRunId) {
+                    val liveA11y = SnapQuizScrollService.instance
+                    if (liveA11y == null) {
+                        stopAutoPilot("无障碍手势服务已断开，全自动已停止", restoreOverlays = true)
+                    } else {
+                        val effectiveShift = if (step.targetPage == 0) 0f else shiftPx
+                        val py = (rawPy + effectiveShift).coerceIn(sh * 0.035f, sh * 0.975f)
+                        if (!isTapInSafeZone(px, py, sw, sh)) {
+                            updateAutoPilotBar("⚠ 跳过危险区坐标「$lbl」")
+                            executeAutoTapQueue(runId, qNum, coordSpace, queue, index + 1, continueLoopAfter)
+                        } else {
+                            updateAutoPilotBar("🤖 第 $qNum 题 · 正在点击「$lbl」")
+                            showTapMarker(px, py, lbl)
+                            liveA11y.performTap(px, py) { _ ->
+                                mainHandler.post {
+                                    executeAutoTapQueue(runId, qNum, coordSpace, queue, index + 1, continueLoopAfter)
+                                }
+                            }
+                        }
+                    }
                 }
             }
+
+            val needsScroll = step.targetPage != 0 &&
+                currentAutoPages.size > 1 &&
+                step.targetPage != currentAutoDisplayedPage
+            if (needsScroll) {
+                navigateAutoScrollToPage(
+                    runId = runId,
+                    qNum = qNum,
+                    targetPage = step.targetPage,
+                    rawTargetY = rawPy,
+                    screenH = sh
+                ) { calibratedShiftPx ->
+                    performTapAt(calibratedShiftPx)
+                }
+            } else {
+                performTapAt(if (step.targetPage == 0) 0f else currentAutoPageShiftPx)
+            }
         }
+    }
+
+    private fun navigateAutoScrollToPage(
+        runId: Int,
+        qNum: Int,
+        targetPage: Int,
+        rawTargetY: Float,
+        screenH: Int,
+        onReady: (Float) -> Unit
+    ) {
+        val totalPages = currentAutoPages.size
+        val targetFp = currentAutoPages.getOrNull(targetPage - 1)?.fingerprint
+        if (targetFp == null || totalPages <= 1) {
+            currentAutoDisplayedPage = targetPage.coerceIn(1, totalPages.coerceAtLeast(1))
+            currentAutoPageShiftPx = 0f
+            onReady(0f)
+            return
+        }
+
+        val initialScrollUp = targetPage < currentAutoDisplayedPage
+        val expectedSteps = abs(targetPage - currentAutoDisplayedPage).coerceAtLeast(1)
+        val maxSwipes = (expectedSteps + 2).coerceAtMost(totalPages + 2)
+        var prevLiveFp: PageFingerprint? = null
+        var bestShiftPx = 0f
+        var bestScore = Double.MAX_VALUE
+
+        fun finishWith(shiftPx: Float) {
+            currentAutoDisplayedPage = targetPage
+            currentAutoPageShiftPx = shiftPx
+            onReady(shiftPx)
+        }
+
+        fun doSwipeStep(swipesDone: Int, scrollUp: Boolean, fraction: Float) {
+            if (!isAutoPilotRunning || runId != autoPilotRunId) return
+            if (isAutoPilotPaused) {
+                pendingAutoResumeAction = { doSwipeStep(swipesDone, scrollUp, fraction) }
+                return
+            }
+            val a11y = SnapQuizScrollService.instance
+            if (a11y == null) {
+                stopAutoPilot("无障碍手势服务已断开，全自动已停止", restoreOverlays = true)
+                return
+            }
+
+            val arrow = if (scrollUp) "↑" else "↓"
+            updateAutoPilotBar("🤖 第 $qNum 题 · ${arrow}回滚至第 $targetPage/$totalPages 页…")
+            val swipeCb: (Boolean) -> Unit = { ok ->
+                mainHandler.post {
+                    if (!isAutoPilotRunning || runId != autoPilotRunId) return@post
+                    if (!ok) {
+                        finishWith(if (bestScore < 12.0) bestShiftPx else 0f)
+                        return@post
+                    }
+                    mainHandler.postDelayed({
+                        if (!isAutoPilotRunning || runId != autoPilotRunId) return@postDelayed
+                        captureManager.beginCleanCaptureWindow()
+                        rootView?.visibility = View.INVISIBLE
+                        autoPilotBarView?.visibility = View.INVISIBLE
+
+                        mainHandler.postDelayed({
+                            if (!isAutoPilotRunning || runId != autoPilotRunId) return@postDelayed
+                            captureManager.finishCaptureFingerprint { liveFp ->
+                                if (!isAutoPilotRunning || runId != autoPilotRunId) return@finishCaptureFingerprint
+                                rootView?.visibility = View.VISIBLE
+                                autoPilotBarView?.visibility = View.VISIBLE
+
+                                if (liveFp == null) {
+                                    finishWith(if (bestScore < 12.0) bestShiftPx else 0f)
+                                    return@finishCaptureFingerprint
+                                }
+
+                                val est = PageChangeDetector.estimateVerticalShift(targetFp, liveFp, screenH)
+                                if (est.meanAbsDiff < bestScore) {
+                                    bestScore = est.meanAbsDiff
+                                    bestShiftPx = est.shiftPx
+                                }
+
+                                val hitEdge = prevLiveFp != null &&
+                                    PageChangeDetector.isScrollAtBottom(prevLiveFp!!, liveFp)
+                                prevLiveFp = liveFp
+
+                                if (est.matched) {
+                                    val adjY = rawTargetY + est.shiftPx
+                                    val inComfortBand = adjY >= screenH * 0.06f && adjY <= screenH * 0.94f
+                                    if (inComfortBand || hitEdge || swipesDone + 1 >= maxSwipes) {
+                                        finishWith(est.shiftPx)
+                                    } else {
+                                        // Target is matched but sitting near edge -> 1 gentle micro-nudge toward center
+                                        val nudgeUp = adjY < screenH * 0.06f
+                                        doSwipeStep(swipesDone + 1, scrollUp = nudgeUp, fraction = 0.28f)
+                                    }
+                                    return@finishCaptureFingerprint
+                                }
+
+                                if (hitEdge || swipesDone + 1 >= maxSwipes) {
+                                    finishWith(if (bestScore < 12.0) bestShiftPx else 0f)
+                                } else {
+                                    doSwipeStep(swipesDone + 1, scrollUp = scrollUp, fraction = 0.50f)
+                                }
+                            }
+                        }, 180L)
+                    }, 460L)
+                }
+            }
+
+            if (scrollUp) {
+                a11y.performScrollUp(fraction = fraction, onComplete = swipeCb)
+            } else {
+                a11y.performScrollDown(fraction = fraction, onComplete = swipeCb)
+            }
+        }
+
+        doSwipeStep(swipesDone = 0, scrollUp = initialScrollUp, fraction = 0.50f)
     }
 
     private fun waitWithCountdown(
@@ -1932,9 +2288,12 @@ class FloatingQuizService : Service() {
         isAutoPilotPaused = false
         autoPilotRunId += 1
         pendingAutoResumeAction = null
-        lastCompletedAutoFp = null
+        autoPrimaryUnifiedModelId = ""
+        lastCompletedAutoFps = emptyList()
         lastCompletedAutoQuestionNorm = ""
-        currentAutoPageFp = null
+        currentAutoPages = emptyList()
+        currentAutoDisplayedPage = 1
+        currentAutoPageShiftPx = 0f
         currentAutoQuestionNorm = ""
         currentAutoFrameDiff = null
         expectingAutoPageTurn = false

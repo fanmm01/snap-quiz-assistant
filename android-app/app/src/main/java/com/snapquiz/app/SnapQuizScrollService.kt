@@ -39,35 +39,58 @@ class SnapQuizScrollService : AccessibilityService() {
         super.onDestroy()
     }
 
-    /**
-     * Performs a smooth controlled upward swipe (scrolls page content down ~50% screen height)
-     * with a gentle ending hold to minimize fling momentum overshoot.
-     */
-    fun performScrollDown(onComplete: (Boolean) -> Unit) {
+    private fun resolveScreenSize(): Pair<Int, Int> {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val widthPx: Int
-        val heightPx: Int
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bounds = wm.maximumWindowMetrics.bounds
-            widthPx = bounds.width().coerceAtLeast(1)
-            heightPx = bounds.height().coerceAtLeast(1)
+            bounds.width().coerceAtLeast(1) to bounds.height().coerceAtLeast(1)
         } else {
             val dm = resources.displayMetrics
-            widthPx = dm.widthPixels.coerceAtLeast(1)
-            heightPx = dm.heightPixels.coerceAtLeast(1)
+            dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
         }
+    }
 
+    /**
+     * Performs a smooth controlled upward swipe (scrolls page content down ~fraction of screen height)
+     * with a gentle ending hold to minimize fling momentum overshoot.
+     */
+    fun performScrollDown(fraction: Float = 0.50f, onComplete: (Boolean) -> Unit) {
+        val (widthPx, heightPx) = resolveScreenSize()
+        val f = fraction.coerceIn(0.20f, 0.65f)
         val x = widthPx * 0.50f
-        val startY = heightPx * 0.74f
-        val endY = heightPx * 0.24f
+        val startY = heightPx * (0.50f + f * 0.48f)
+        val endY = heightPx * (0.50f - f * 0.52f)
+        dispatchControlledSwipe(x, startY, endY, -2f, 420L, onComplete)
+    }
 
+    /**
+     * Performs a smooth controlled downward swipe (scrolls page content back UP toward top)
+     * with a gentle ending hold to minimize fling momentum overshoot.
+     */
+    fun performScrollUp(fraction: Float = 0.50f, onComplete: (Boolean) -> Unit) {
+        val (widthPx, heightPx) = resolveScreenSize()
+        val f = fraction.coerceIn(0.20f, 0.65f)
+        val x = widthPx * 0.50f
+        val startY = heightPx * (0.50f - f * 0.48f)
+        val endY = heightPx * (0.50f + f * 0.52f)
+        dispatchControlledSwipe(x, startY, endY, +2f, 420L, onComplete)
+    }
+
+    private fun dispatchControlledSwipe(
+        x: Float,
+        startY: Float,
+        endY: Float,
+        anchorDelta: Float,
+        durationMs: Long,
+        onComplete: (Boolean) -> Unit
+    ) {
         val path = Path().apply {
             moveTo(x, startY)
             lineTo(x, endY)
             // Tiny trailing anchor keeps final velocity near zero to avoid inertial overshoot
-            lineTo(x, endY - 2f)
+            lineTo(x, (endY + anchorDelta).coerceAtLeast(1f))
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 420L)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
 
         val dispatched = try {

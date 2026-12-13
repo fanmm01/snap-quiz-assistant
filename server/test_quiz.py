@@ -764,3 +764,24 @@ class DualEngineV13Test(IsolatedAsyncioTestCase):
         self.assertIsNotNone(ac)
         self.assertEqual(ac["options"][0]["x"], 500.0)
         self.assertEqual(ac["next_button"]["y"], 894.0)
+
+    def test_auto_click_multipage_prompt_and_page_field(self):
+        from quiz_common import auto_click_instructions, parse_auto_click_block
+
+        inst = auto_click_instructions(1080, 2400, image_count=3)
+        self.assertIn('"page":3', inst)
+        self.assertIn('"page":0', inst)
+        self.assertIn("当前屏幕正停留在第 3 张", inst)
+
+        raw = (
+            "【题目】多页长题干\n【答案】A, D\n【解析】跨页选择。\n"
+            "【自动点击】\n"
+            '{"coord_space":"norm_1000","options":[{"label":"A","x":480,"y":720,"page":1},{"label":"D","x":490,"y":610,"page":3}],'
+            '"confirm_button":null,"next_button":{"label":"下一题","x":750,"y":910,"page":0},"can_continue":true,"note":""}'
+        )
+        cleaned, ac = parse_auto_click_block(raw)
+        self.assertNotIn("coord_space", cleaned)
+        self.assertIsNotNone(ac)
+        self.assertEqual(ac["options"][0]["page"], 1)
+        self.assertEqual(ac["options"][1]["page"], 3)
+        self.assertEqual(ac["next_button"]["page"], 0)

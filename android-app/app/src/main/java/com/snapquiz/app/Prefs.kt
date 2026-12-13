@@ -367,6 +367,14 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_AUTO_FALLBACK_PROVIDER, true)
         set(value) = sp.edit().putBoolean(KEY_AUTO_FALLBACK_PROVIDER, value).apply()
 
+    var autoReturnAfterRefusal: Boolean
+        get() = sp.getBoolean(KEY_AUTO_RETURN_AFTER_REFUSAL, false)
+        set(value) = sp.edit().putBoolean(KEY_AUTO_RETURN_AFTER_REFUSAL, value).apply()
+
+    var autoScrollCapture: Boolean
+        get() = sp.getBoolean(KEY_AUTO_SCROLL_CAPTURE, true)
+        set(value) = sp.edit().putBoolean(KEY_AUTO_SCROLL_CAPTURE, value).apply()
+
     fun sampleDelayMs(minMs: Long, maxMs: Long): Long {
         if (maxMs <= minMs) return minMs
         return Random.nextLong(minMs, maxMs + 1L)
@@ -446,6 +454,8 @@ class Prefs(context: Context) {
         private const val KEY_AUTO_MAX_QUESTIONS = "auto_max_questions"
         private const val KEY_AUTO_STOP_ON_SAME_PAGE = "auto_stop_on_same_page"
         private const val KEY_AUTO_FALLBACK_PROVIDER = "auto_fallback_provider"
+        private const val KEY_AUTO_RETURN_AFTER_REFUSAL = "auto_return_after_refusal"
+        private const val KEY_AUTO_SCROLL_CAPTURE = "auto_scroll_capture"
         private const val KEY_MODELS_CACHE = "models_cache_json"
 
         val DEFAULT_MODELS = listOf(
