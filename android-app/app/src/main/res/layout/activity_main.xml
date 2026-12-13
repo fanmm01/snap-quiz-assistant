@@ -59,10 +59,10 @@
                 android:layout_width="0dp"
                 android:layout_height="42dp"
                 android:layout_weight="1"
-                android:background="@drawable/bg_btn_secondary"
-                android:text="🔌 API 提供商管理"
+                android:background="@drawable/bg_btn_primary"
+                android:text="🔑 自定义 API Key (0)"
                 android:textAllCaps="false"
-                android:textColor="#E0F2FE"
+                android:textColor="#FFFFFF"
                 android:textSize="13sp"
                 android:textStyle="bold" />
 
@@ -149,21 +149,45 @@
                 android:textSize="14sp" />
             </LinearLayout>
 
-            <TextView
-                android:id="@+id/tvCustomProviderHint"
+            <!-- Coexisting Custom API Quick Entry Row -->
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:text=""
-                android:textColor="#94A3B8"
-                android:textSize="12sp"
-                android:visibility="gone" />
+                android:layout_marginTop="12dp"
+                android:background="@drawable/bg_input"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="8dp">
+
+                <TextView
+                    android:id="@+id/tvCustomProviderHint"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="自定义 API：未配置（可与自建服务器共存于下方模型列表）"
+                    android:textColor="#CBD5E1"
+                    android:textSize="11.5sp" />
+
+                <TextView
+                    android:id="@+id/btnAddCustomApiMain"
+                    android:layout_width="wrap_content"
+                    android:layout_height="30dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_btn_primary"
+                    android:gravity="center"
+                    android:paddingHorizontal="10dp"
+                    android:text="+ 填写 API Key"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
 
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
-                android:text="答题模型（支持切换，悬浮窗内也可随时切换）"
+                android:text="统一模型列表（自建 Gemini / Codex / Claude 与自定义 API 共存，悬浮窗内亦可随时切换）"
                 android:textColor="#94A3B8"
                 android:textSize="12sp" />
 
@@ -754,6 +778,17 @@
                 android:buttonTint="#38BDF8"
                 android:checked="true"
                 android:text="防死循环：连续未翻页自动停止（推荐开启）"
+                android:textColor="#CBD5E1"
+                android:textSize="12sp" />
+
+            <CheckBox
+                android:id="@+id/cbAutoFallbackProvider"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:buttonTint="#10B981"
+                android:checked="true"
+                android:text="遇拒答/失败自动切换提供商（Gemini ↔ Codex → Claude → 自定义）"
                 android:textColor="#CBD5E1"
                 android:textSize="12sp" />
         </LinearLayout>

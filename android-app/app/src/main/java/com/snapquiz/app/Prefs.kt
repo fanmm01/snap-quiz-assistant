@@ -9,17 +9,23 @@ import kotlin.random.Random
 data class ModelOption(
     val id: String,
     val label: String,
-    val shortLabel: String
+    val shortLabel: String,
+    val customProviderName: String? = null
 ) {
+    val isCustom: Boolean
+        get() = id.startsWith(ProviderProfile.CUSTOM_PREFIX)
+
     val effort: String?
         get() = when {
-            id.startsWith("codex:") -> id.substringAfterLast(':', "")
-            id.startsWith("gemini-") || id.startsWith("claude-") -> id.substringAfterLast('-')
+            isCustom -> shortLabel
+            id.startsWith("codex:") -> id.substringAfterLast(':', "").let { effortLabels[it] }
+            id.startsWith("gemini-") || id.startsWith("claude-") -> id.substringAfterLast('-').let { effortLabels[it] }
             else -> null
-        }?.let { effortLabels[it] }
+        }
 
     val family: String
         get() = when {
+            isCustom -> "🔌 ${customProviderName?.takeIf { it.isNotBlank() } ?: "自定义"}"
             effort == null -> shortLabel
             id.startsWith("codex:") -> id.substringAfter(':').substringBefore(':').removePrefix("gpt-")
             else -> label.substringBefore(" (").removePrefix("Gemini 4 ").removePrefix("Claude ")
@@ -135,11 +141,16 @@ class Prefs(context: Context) {
         get() = sp.getInt(KEY_SCROLL_MAX_PAGES, 4).coerceIn(2, 8)
         set(value) = sp.edit().putInt(KEY_SCROLL_MAX_PAGES, value.coerceIn(2, 8)).apply()
 
-    // v1.4.0: Multi-Provider Management
+    // v1.5.0: Unified Multi-Provider Coexistence (Self-hosted Gemini/Codex/Claude + Custom APIs)
     var activeProviderId: String
         get() = sp.getString(KEY_ACTIVE_PROVIDER_ID, ProviderProfile.BUILTIN_SERVER_ID)?.trim().orEmpty()
             .ifEmpty { ProviderProfile.BUILTIN_SERVER_ID }
         set(value) = sp.edit().putString(KEY_ACTIVE_PROVIDER_ID, value.trim().ifEmpty { ProviderProfile.BUILTIN_SERVER_ID }).apply()
+
+    fun isSelfHostedConfigured(): Boolean {
+        val u = serverUrl.trim()
+        return (u.startsWith("http://") || u.startsWith("https://")) && !u.contains("YOUR_SERVER_IP")
+    }
 
     fun getCustomProviders(): List<ProviderProfile> {
         val raw = sp.getString(KEY_CUSTOM_PROVIDERS_JSON, null) ?: return emptyList()
@@ -164,48 +175,132 @@ class Prefs(context: Context) {
         sp.edit().putString(KEY_CUSTOM_PROVIDERS_JSON, arr.toString()).apply()
     }
 
+    /**
+     * Unified model catalog combining ALL self-hosted server models (Gemini / Codex / Claude)
+     * together with ALL enabled Custom API providers' models in a single list.
+     */
+    fun getUnifiedModels(): List<ModelOption> {
+        val out = ArrayList<ModelOption>()
+        out.addAll(getModels())
+        for (p in getCustomProviders()) {
+            if (!p.enabled) continue
+            for (m in p.models) {
+                val uid = ProviderProfile.makeCustomUnifiedId(p.id, m.id)
+                out.add(
+                    ModelOption(
+                        id = uid,
+                        label = "[自定义·${p.name}] ${m.label}",
+                        shortLabel = m.shortLabel,
+                        customProviderName = p.name
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    var selectedUnifiedModelId: String
+        get() {
+            val saved = sp.getString(KEY_UNIFIED_MODEL_ID, null)?.trim().orEmpty()
+            if (saved.isNotEmpty()) {
+                val parsed = ProviderProfile.parseCustomUnifiedId(saved)
+                if (parsed == null) return saved
+                val (pid, _) = parsed
+                val prof = getCustomProviders().firstOrNull { it.id == pid && it.enabled }
+                if (prof != null) return saved
+                // Custom profile removed or disabled -> safely fall back to server model
+                return modelId
+            }
+            // Seamless one-time migration from v1.4.x activeProviderId + modelId
+            val legacyPid = activeProviderId
+            if (legacyPid != ProviderProfile.BUILTIN_SERVER_ID) {
+                val prof = getCustomProviders().firstOrNull { it.id == legacyPid && it.enabled }
+                if (prof != null) {
+                    return ProviderProfile.makeCustomUnifiedId(prof.id, prof.effectiveModelId())
+                }
+            }
+            return modelId
+        }
+        set(value) {
+            val v = value.trim()
+            if (v.isEmpty()) return
+            sp.edit().putString(KEY_UNIFIED_MODEL_ID, v).apply()
+            val parsed = ProviderProfile.parseCustomUnifiedId(v)
+            if (parsed != null) {
+                val (pid, rawMid) = parsed
+                activeProviderId = pid
+                val updated = getCustomProviders().map { p ->
+                    if (p.id == pid) p.copy(selectedModelId = rawMid) else p
+                }
+                saveCustomProviders(updated)
+            } else {
+                activeProviderId = ProviderProfile.BUILTIN_SERVER_ID
+                modelId = v
+                val fam = AutoFallbackPlanner.classifyFamily(v)
+                rememberFamilyModel(fam, v)
+            }
+        }
+
+    fun resolveRoute(unifiedId: String = selectedUnifiedModelId): SolveRoute {
+        val parsed = ProviderProfile.parseCustomUnifiedId(unifiedId)
+        if (parsed != null) {
+            val (pid, rawMid) = parsed
+            val prof = getCustomProviders().firstOrNull { it.id == pid }
+            if (prof != null) {
+                return SolveRoute.CustomApi(prof, rawMid.ifBlank { prof.effectiveModelId() })
+            }
+            return SolveRoute.SelfHosted(modelId)
+        }
+        return SolveRoute.SelfHosted(unifiedId.ifBlank { modelId })
+    }
+
     fun getActiveCustomProvider(): ProviderProfile? {
-        val id = activeProviderId
-        if (id == ProviderProfile.BUILTIN_SERVER_ID) return null
-        return getCustomProviders().firstOrNull { it.id == id }
+        return (resolveRoute(selectedUnifiedModelId) as? SolveRoute.CustomApi)?.profile
     }
 
-    fun getActiveProviderName(): String {
-        return getActiveCustomProvider()?.name ?: "SnapQuiz 服务器"
-    }
-
-    fun getActiveModels(): List<ModelOption> {
-        val custom = getActiveCustomProvider()
-        return if (custom != null) custom.models else getModels()
-    }
-
-    fun getActiveModelId(): String {
-        val custom = getActiveCustomProvider()
-        return if (custom != null) custom.effectiveModelId() else modelId
-    }
-
-    fun setActiveModelId(newModelId: String) {
-        val custom = getActiveCustomProvider()
-        if (custom == null) {
-            modelId = newModelId
-            return
-        }
-        val list = getCustomProviders().map { p ->
-            if (p.id == custom.id) p.copy(selectedModelId = newModelId) else p
-        }
-        saveCustomProviders(list)
-    }
-
-    fun activeShortLabelFor(id: String): String {
-        val custom = getActiveCustomProvider()
-        return if (custom != null) {
-            custom.models.firstOrNull { it.id == id }?.shortLabel ?: ProviderProfile.compactModelLabel(id)
-        } else {
-            shortLabelFor(id)
+    fun getActiveProviderName(unifiedId: String = selectedUnifiedModelId): String {
+        return when (val r = resolveRoute(unifiedId)) {
+            is SolveRoute.CustomApi -> r.profile.name
+            is SolveRoute.SelfHosted -> "SnapQuiz 服务器"
         }
     }
 
-    // v1.4.0: Full-Auto Mode Randomized Delay Ranges (min..max in milliseconds)
+    fun getActiveModels(): List<ModelOption> = getUnifiedModels()
+
+    fun getActiveModelId(): String = selectedUnifiedModelId
+
+    fun setActiveModelId(newUnifiedId: String) {
+        selectedUnifiedModelId = newUnifiedId
+    }
+
+    fun activeShortLabelFor(unifiedId: String): String {
+        val parsed = ProviderProfile.parseCustomUnifiedId(unifiedId)
+        if (parsed != null) {
+            val (pid, rawMid) = parsed
+            val prof = getCustomProviders().firstOrNull { it.id == pid }
+            val modelShort = prof?.models?.firstOrNull { it.id == rawMid }?.shortLabel
+                ?: ProviderProfile.compactModelLabel(rawMid)
+            val provShort = prof?.name?.let { if (it.length <= 5) it else it.take(4) + "…" } ?: "自定义"
+            return "$provShort·$modelShort"
+        }
+        return shortLabelFor(unifiedId)
+    }
+
+    fun rememberFamilyModel(family: ProviderFamily, serverModelId: String) {
+        if (family == ProviderFamily.CUSTOM || serverModelId.isBlank()) return
+        sp.edit().putString("last_family_model_${family.key}", serverModelId).apply()
+    }
+
+    fun getLastFamilyModels(): Map<ProviderFamily, String> {
+        val out = HashMap<ProviderFamily, String>()
+        for (f in listOf(ProviderFamily.GEMINI, ProviderFamily.CODEX, ProviderFamily.CLAUDE)) {
+            val v = sp.getString("last_family_model_${f.key}", null)?.trim().orEmpty()
+            if (v.isNotEmpty()) out[f] = v
+        }
+        return out
+    }
+
+    // v1.4.0+: Full-Auto Mode Randomized Delay Ranges & Guardrails
     var autoOptionDelayMinMs: Long
         get() = sp.getLong(KEY_AUTO_OPT_MIN_MS, 800L).coerceIn(200L, 8000L)
         set(value) {
@@ -268,6 +363,10 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_AUTO_STOP_ON_SAME_PAGE, true)
         set(value) = sp.edit().putBoolean(KEY_AUTO_STOP_ON_SAME_PAGE, value).apply()
 
+    var autoFallbackProvider: Boolean
+        get() = sp.getBoolean(KEY_AUTO_FALLBACK_PROVIDER, true)
+        set(value) = sp.edit().putBoolean(KEY_AUTO_FALLBACK_PROVIDER, value).apply()
+
     fun sampleDelayMs(minMs: Long, maxMs: Long): Long {
         if (maxMs <= minMs) return minMs
         return Random.nextLong(minMs, maxMs + 1L)
@@ -322,6 +421,7 @@ class Prefs(context: Context) {
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_API_TOKEN = "api_token"
         private const val KEY_MODEL = "model_id"
+        private const val KEY_UNIFIED_MODEL_ID = "unified_model_id"
         private const val KEY_BRIDGE_GROUP = "bridge_group_id"
         private const val KEY_BRIDGE_MODE = "bridge_mode"
         private const val KEY_ALLOW_TOOLS = "allow_tools"
@@ -345,6 +445,7 @@ class Prefs(context: Context) {
         private const val KEY_AUTO_SETTLE_MAX_MS = "auto_settle_max_ms"
         private const val KEY_AUTO_MAX_QUESTIONS = "auto_max_questions"
         private const val KEY_AUTO_STOP_ON_SAME_PAGE = "auto_stop_on_same_page"
+        private const val KEY_AUTO_FALLBACK_PROVIDER = "auto_fallback_provider"
         private const val KEY_MODELS_CACHE = "models_cache_json"
 
         val DEFAULT_MODELS = listOf(

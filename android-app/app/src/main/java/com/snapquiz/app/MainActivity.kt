@@ -48,6 +48,7 @@ class MainActivity : AppCompatActivity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private lateinit var tvVersionPill: TextView
+    private lateinit var btnManageProvidersMain: Button
     private lateinit var btnOpenHistoryMain: Button
     private lateinit var tvActiveProviderBanner: TextView
     private lateinit var boxSelfHostedInputs: View
@@ -73,6 +74,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvSettleMax: TextView
     private lateinit var tvAutoMaxQ: TextView
     private lateinit var cbAutoStopOnSamePage: CheckBox
+    private lateinit var cbAutoFallbackProvider: CheckBox
     private lateinit var etBridgeGroup: EditText
     private lateinit var rgBridgeMode: RadioGroup
     private lateinit var rbModeAppend: RadioButton
@@ -130,6 +132,7 @@ class MainActivity : AppCompatActivity() {
         historyStore = QuizHistoryStore(this)
 
         tvVersionPill = findViewById(R.id.tvVersionPill)
+        btnManageProvidersMain = findViewById(R.id.btnManageProviders)
         btnOpenHistoryMain = findViewById(R.id.btnOpenHistoryMain)
         tvActiveProviderBanner = findViewById(R.id.tvActiveProviderBanner)
         boxSelfHostedInputs = findViewById(R.id.boxSelfHostedInputs)
@@ -155,6 +158,7 @@ class MainActivity : AppCompatActivity() {
         tvSettleMax = findViewById(R.id.tvSettleMax)
         tvAutoMaxQ = findViewById(R.id.tvAutoMaxQ)
         cbAutoStopOnSamePage = findViewById(R.id.cbAutoStopOnSamePage)
+        cbAutoFallbackProvider = findViewById(R.id.cbAutoFallbackProvider)
         etBridgeGroup = findViewById(R.id.etBridgeGroup)
         rgBridgeMode = findViewById(R.id.rgBridgeMode)
         rbModeAppend = findViewById(R.id.rbModeAppend)
@@ -197,9 +201,16 @@ class MainActivity : AppCompatActivity() {
             tvScrollMaxPages.text = "$next 页"
         }
 
-        findViewById<Button>(R.id.btnManageProviders).setOnClickListener {
+        btnManageProvidersMain.setOnClickListener {
             saveInputs()
             startActivity(Intent(this, ProviderManagerActivity::class.java))
+        }
+        findViewById<View>(R.id.btnAddCustomApiMain).setOnClickListener {
+            saveInputs()
+            val intent = Intent(this, ProviderManagerActivity::class.java).apply {
+                putExtra(ProviderManagerActivity.EXTRA_OPEN_ADD, true)
+            }
+            startActivity(intent)
         }
         btnOpenHistoryMain.setOnClickListener {
             startActivity(Intent(this, HistoryActivity::class.java))
@@ -213,7 +224,7 @@ class MainActivity : AppCompatActivity() {
             rbModeAppend.isChecked = true
         }
 
-        bindModelSpinner(prefs.getModels(), prefs.modelId)
+        bindModelSpinner(prefs.getUnifiedModels(), prefs.selectedUnifiedModelId)
 
         findViewById<Button>(R.id.btnTestConn).setOnClickListener {
             saveInputs()
@@ -290,18 +301,35 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshProviderUi() {
-        val custom = prefs.getActiveCustomProvider()
-        if (custom == null) {
-            tvActiveProviderBanner.text = "当前引擎：SnapQuiz 自建服务器"
-            boxSelfHostedInputs.visibility = View.VISIBLE
-            tvCustomProviderHint.visibility = View.GONE
-            bindModelSpinner(prefs.getModels(), prefs.modelId)
+        val customs = prefs.getCustomProviders()
+        val enabledCustoms = customs.filter { it.enabled }
+        btnManageProvidersMain.text = "🔑 自定义 API Key (${enabledCustoms.size})"
+
+        // Always keep self-hosted server configuration visible so server & custom APIs truly coexist
+        boxSelfHostedInputs.visibility = View.VISIBLE
+        tvCustomProviderHint.visibility = View.VISIBLE
+        tvCustomProviderHint.text = if (enabledCustoms.isEmpty()) {
+            "自定义 API：未配置（可与 Gemini / Codex / Claude 共存于下方模型列表）"
         } else {
-            tvActiveProviderBanner.text = "当前引擎：${custom.name}（${custom.type.displayName}）"
-            boxSelfHostedInputs.visibility = View.GONE
-            tvCustomProviderHint.visibility = View.VISIBLE
-            tvCustomProviderHint.text = "直连地址：${custom.baseUrl}（点上方「API 提供商管理」可切换或编辑）"
-            bindModelSpinner(custom.models, custom.effectiveModelId())
+            val names = enabledCustoms.joinToString("、") { "${it.name}(${it.models.size})" }
+            "已共存自定义 API：$names"
+        }
+
+        updateActiveRouteBanner(prefs.selectedUnifiedModelId)
+        bindModelSpinner(prefs.getUnifiedModels(), prefs.selectedUnifiedModelId)
+    }
+
+    private fun updateActiveRouteBanner(unifiedModelId: String) {
+        when (val route = prefs.resolveRoute(unifiedModelId)) {
+            is SolveRoute.CustomApi -> {
+                tvActiveProviderBanner.text =
+                    "当前路由：🔌 ${route.profile.name}（${route.profile.type.displayName}）"
+            }
+            is SolveRoute.SelfHosted -> {
+                val fam = AutoFallbackPlanner.classifyFamily(route.serverModelId)
+                tvActiveProviderBanner.text =
+                    "当前路由：SnapQuiz 自建服务器（${fam.displayName}）"
+            }
         }
     }
 
@@ -400,6 +428,10 @@ class MainActivity : AppCompatActivity() {
         cbAutoStopOnSamePage.setOnCheckedChangeListener { _, isChecked ->
             prefs.autoStopOnSamePage = isChecked
         }
+        cbAutoFallbackProvider.isChecked = prefs.autoFallbackProvider
+        cbAutoFallbackProvider.setOnCheckedChangeListener { _, isChecked ->
+            prefs.autoFallbackProvider = isChecked
+        }
         refreshAutoDelayLabels()
     }
 
@@ -447,13 +479,16 @@ class MainActivity : AppCompatActivity() {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (suppressSpinnerCallback) return
                 val picked = currentModels.getOrNull(position) ?: return
-                if (prefs.getActiveModelId() != picked.id) {
-                    prefs.setActiveModelId(picked.id)
-                    if (prefs.getActiveCustomProvider() == null) {
+                if (prefs.selectedUnifiedModelId != picked.id) {
+                    prefs.selectedUnifiedModelId = picked.id
+                    updateActiveRouteBanner(picked.id)
+                    FloatingQuizService.refreshModelList()
+                    val route = prefs.resolveRoute(picked.id)
+                    if (route is SolveRoute.SelfHosted) {
                         val url = etServerUrl.text.toString()
                         val token = etApiToken.text.toString()
                         uiScope.launch(Dispatchers.IO) {
-                            apiClient.warmupModel(url, token, picked.id)
+                            apiClient.warmupModel(url, token, route.serverModelId)
                         }
                     }
                 }
@@ -551,32 +586,33 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun runConnectionTest() {
-        tvConnStatus.text = "正在测试连接…"
+        tvConnStatus.text = "正在测试连接并同步模型…"
         tvConnStatus.setTextColor(0xFF38BDF8.toInt())
-        val custom = prefs.getActiveCustomProvider()
-        if (custom != null) {
+        val route = prefs.resolveRoute(prefs.selectedUnifiedModelId)
+        if (route is SolveRoute.CustomApi) {
+            val custom = route.profile
             uiScope.launch {
                 val res = withContext(Dispatchers.IO) {
                     directClient.testAndFetchModels(custom)
                 }
                 if (res.ok) {
                     if (res.models.isNotEmpty()) {
-                        val updated = custom.copy(
-                            models = res.models,
-                            selectedModelId = if (res.models.any { it.id == custom.selectedModelId }) {
-                                custom.selectedModelId
-                            } else {
-                                res.defaultModel ?: res.models.first().id
-                            }
-                        )
+                        val keepMid = if (res.models.any { it.id == route.rawModelId }) {
+                            route.rawModelId
+                        } else {
+                            res.defaultModel ?: res.models.first().id
+                        }
+                        val updated = custom.copy(models = res.models, selectedModelId = keepMid)
                         val list = prefs.getCustomProviders().map { if (it.id == custom.id) updated else it }
                         prefs.saveCustomProviders(list)
-                        bindModelSpinner(updated.models, updated.effectiveModelId())
+                        prefs.selectedUnifiedModelId = ProviderProfile.makeCustomUnifiedId(updated.id, keepMid)
+                        refreshProviderUi()
+                        FloatingQuizService.refreshModelList()
                     }
-                    tvConnStatus.text = "✓ ${res.message}"
+                    tvConnStatus.text = "✓ [${custom.name}] ${res.message}"
                     tvConnStatus.setTextColor(0xFF4ADE80.toInt())
                 } else {
-                    tvConnStatus.text = "✗ ${res.message}"
+                    tvConnStatus.text = "✗ [${custom.name}] ${res.message}"
                     tvConnStatus.setTextColor(0xFFFCA5A5.toInt())
                 }
             }
@@ -592,13 +628,15 @@ class MainActivity : AppCompatActivity() {
             if (res.ok) {
                 if (res.models.isNotEmpty()) {
                     prefs.saveModels(res.models)
-                    val target = if (res.models.any { it.id == prefs.modelId }) {
-                        prefs.modelId
+                    val curServerId = (prefs.resolveRoute() as? SolveRoute.SelfHosted)?.serverModelId ?: prefs.modelId
+                    val target = if (res.models.any { it.id == curServerId }) {
+                        curServerId
                     } else {
                         res.defaultModel ?: res.models.first().id
                     }
-                    prefs.modelId = target
-                    bindModelSpinner(res.models, target)
+                    prefs.selectedUnifiedModelId = target
+                    refreshProviderUi()
+                    FloatingQuizService.refreshModelList()
                 }
                 tvConnStatus.text = "✓ ${res.message}"
                 tvConnStatus.setTextColor(0xFF4ADE80.toInt())

@@ -17,8 +17,14 @@ enum class ProviderType(val wire: String, val displayName: String) {
     }
 }
 
+sealed class SolveRoute {
+    data class SelfHosted(val serverModelId: String) : SolveRoute()
+    data class CustomApi(val profile: ProviderProfile, val rawModelId: String) : SolveRoute()
+}
+
 data class ProviderPreset(
     val title: String,
+    val shortChip: String,
     val type: ProviderType,
     val baseUrl: String,
     val defaultModelsCsv: String
@@ -31,7 +37,8 @@ data class ProviderProfile(
     val baseUrl: String,
     val apiKey: String,
     val models: List<ModelOption>,
-    val selectedModelId: String
+    val selectedModelId: String,
+    val enabled: Boolean = true
 ) {
     fun effectiveModelId(): String {
         if (selectedModelId.isNotBlank() && models.any { it.id == selectedModelId }) {
@@ -58,58 +65,80 @@ data class ProviderProfile(
             put("base_url", baseUrl)
             put("api_key", apiKey)
             put("selected_model_id", selectedModelId)
+            put("enabled", enabled)
             put("models", mArr)
         }
     }
 
     companion object {
         const val BUILTIN_SERVER_ID = "builtin_snapquiz_server"
+        const val CUSTOM_PREFIX = "custom::"
+
+        fun makeCustomUnifiedId(profileId: String, rawModelId: String): String {
+            return "$CUSTOM_PREFIX$profileId::$rawModelId"
+        }
+
+        fun parseCustomUnifiedId(unifiedId: String): Pair<String, String>? {
+            if (!unifiedId.startsWith(CUSTOM_PREFIX)) return null
+            val rest = unifiedId.removePrefix(CUSTOM_PREFIX)
+            val sep = rest.indexOf("::")
+            if (sep <= 0 || sep + 2 >= rest.length) return null
+            return rest.substring(0, sep) to rest.substring(sep + 2)
+        }
 
         val PRESETS = listOf(
             ProviderPreset(
                 title = "OpenAI 官方",
+                shortChip = "OpenAI",
                 type = ProviderType.OPENAI_COMPAT,
                 baseUrl = "https://api.openai.com/v1",
                 defaultModelsCsv = "gpt-4o,gpt-4o-mini,o4-mini"
             ),
             ProviderPreset(
                 title = "OpenRouter 聚合",
+                shortChip = "OpenRouter",
                 type = ProviderType.OPENAI_COMPAT,
                 baseUrl = "https://openrouter.ai/api/v1",
                 defaultModelsCsv = "google/gemini-2.5-pro,google/gemini-2.5-flash,openai/gpt-4o,anthropic/claude-sonnet-4"
             ),
             ProviderPreset(
-                title = "Google Gemini 原生",
+                title = "Google Gemini 官方",
+                shortChip = "Gemini 官方",
                 type = ProviderType.GEMINI_NATIVE,
                 baseUrl = "https://generativelanguage.googleapis.com/v1beta",
                 defaultModelsCsv = "gemini-2.5-flash,gemini-2.5-pro"
             ),
             ProviderPreset(
-                title = "Anthropic Claude 原生",
+                title = "Anthropic Claude 官方",
+                shortChip = "Claude 官方",
                 type = ProviderType.ANTHROPIC_NATIVE,
                 baseUrl = "https://api.anthropic.com/v1",
                 defaultModelsCsv = "claude-sonnet-4-20250514,claude-3-7-sonnet-latest"
             ),
             ProviderPreset(
-                title = "通义千问 DashScope (Qwen-VL)",
+                title = "通义千问 DashScope",
+                shortChip = "通义千问",
                 type = ProviderType.OPENAI_COMPAT,
                 baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
                 defaultModelsCsv = "qwen-vl-max,qwen-vl-plus,qwen2.5-vl-72b-instruct"
             ),
             ProviderPreset(
-                title = "智谱 GLM (视觉模型)",
+                title = "智谱 GLM 视觉",
+                shortChip = "智谱 GLM",
                 type = ProviderType.OPENAI_COMPAT,
                 baseUrl = "https://open.bigmodel.cn/api/paas/v4",
                 defaultModelsCsv = "glm-4v-plus,glm-4v-flash"
             ),
             ProviderPreset(
                 title = "硅基流动 SiliconFlow",
+                shortChip = "硅基流动",
                 type = ProviderType.OPENAI_COMPAT,
                 baseUrl = "https://api.siliconflow.cn/v1",
                 defaultModelsCsv = "Qwen/Qwen2.5-VL-72B-Instruct,Pro/Qwen/Qwen2.5-VL-7B-Instruct"
             ),
             ProviderPreset(
                 title = "自定义 OpenAI 兼容 / OneAPI",
+                shortChip = "自定义中转",
                 type = ProviderType.OPENAI_COMPAT,
                 baseUrl = "https://your-api-host/v1",
                 defaultModelsCsv = "gpt-4o"
@@ -141,7 +170,8 @@ data class ProviderProfile(
             baseUrl: String,
             apiKey: String,
             models: List<ModelOption>,
-            selectedModelId: String = ""
+            selectedModelId: String = "",
+            enabled: Boolean = true
         ): ProviderProfile {
             val safeModels = models.ifEmpty { parseModelsCsv("gpt-4o") }
             return ProviderProfile(
@@ -151,7 +181,8 @@ data class ProviderProfile(
                 baseUrl = baseUrl.trim().trimEnd('/'),
                 apiKey = apiKey.trim(),
                 models = safeModels,
-                selectedModelId = selectedModelId.ifBlank { safeModels.first().id }
+                selectedModelId = selectedModelId.ifBlank { safeModels.first().id },
+                enabled = enabled
             )
         }
 
@@ -184,7 +215,8 @@ data class ProviderProfile(
                 baseUrl = obj.optString("base_url", "").trim().trimEnd('/'),
                 apiKey = obj.optString("api_key", "").trim(),
                 models = models.ifEmpty { parseModelsCsv("gpt-4o") },
-                selectedModelId = sel.ifBlank { models.firstOrNull()?.id.orEmpty() }
+                selectedModelId = sel.ifBlank { models.firstOrNull()?.id.orEmpty() },
+                enabled = obj.optBoolean("enabled", true)
             )
         }
     }

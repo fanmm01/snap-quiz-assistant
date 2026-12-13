@@ -198,6 +198,7 @@ class FloatingQuizService : Service() {
     private var isAutoPilotPaused = false
     private var autoPilotRunId = 0
     private var autoQuestionsCompleted = 0
+    private var autoActiveUnifiedModelId: String = ""
     private var lastCompletedAutoFp: PageFingerprint? = null
     private var lastCompletedAutoQuestionNorm: String = ""
     private var currentAutoPageFp: PageFingerprint? = null
@@ -267,9 +268,15 @@ class FloatingQuizService : Service() {
         refreshModelBadgeAndChips()
         showIdle()
 
-        // Silently pre-spawn server worker if using self-hosted SnapQuiz server
-        if (prefs.getActiveCustomProvider() == null) {
-            triggerBackgroundWarmup(prefs.modelId)
+        // Silently sync server model catalog (ensures Codex/Claude models are known for fallback) & warmup
+        if (prefs.isSelfHostedConfigured()) {
+            if (prefs.getModels().none { it.id.startsWith("codex:") }) {
+                triggerBackgroundModelSync()
+            }
+            val initRoute = prefs.resolveRoute()
+            if (initRoute is SolveRoute.SelfHosted) {
+                triggerBackgroundWarmup(initRoute.serverModelId)
+            }
         }
         return START_NOT_STICKY
     }
@@ -977,7 +984,7 @@ class FloatingQuizService : Service() {
         val currentId = prefs.getActiveModelId()
         for ((name, options) in groups) {
             addChip(modelChipRow, name, name == family) {
-                if (options.size == 1 && options.first().effort == null) {
+                if (options.size == 1 && (options.first().effort == null || options.first().isCustom)) {
                     selectModel(options.first())
                 } else {
                     showModelGroup(groups, name)
@@ -985,7 +992,7 @@ class FloatingQuizService : Service() {
             }
         }
         val groupOpts = groups.getValue(family)
-        val hasEfforts = groupOpts.size > 1 || groupOpts.firstOrNull()?.effort != null
+        val hasEfforts = groupOpts.size > 1 || (groupOpts.firstOrNull()?.let { it.effort != null && !it.isCustom } == true)
         (effortChipRow.parent as View).visibility = if (hasEfforts) View.VISIBLE else View.GONE
         if (hasEfforts) {
             for (opt in groupOpts) {
@@ -1000,13 +1007,17 @@ class FloatingQuizService : Service() {
     }
 
     private fun selectModel(opt: ModelOption) {
-        if (prefs.getActiveModelId() != opt.id) {
-            prefs.setActiveModelId(opt.id)
-            refreshModelBadgeAndChips()
-            if (prefs.getActiveCustomProvider() == null) {
-                triggerBackgroundWarmup(opt.id)
+        if (prefs.selectedUnifiedModelId != opt.id) {
+            prefs.selectedUnifiedModelId = opt.id
+            if (isAutoPilotRunning) {
+                autoActiveUnifiedModelId = opt.id
             }
-            Toast.makeText(this, "已切换模型：${opt.shortLabel}", Toast.LENGTH_SHORT).show()
+            refreshModelBadgeAndChips()
+            val route = prefs.resolveRoute(opt.id)
+            if (route is SolveRoute.SelfHosted) {
+                triggerBackgroundWarmup(route.serverModelId)
+            }
+            Toast.makeText(this, "已切换模型：${prefs.activeShortLabelFor(opt.id)}", Toast.LENGTH_SHORT).show()
         }
         paneModelPicker.visibility = View.GONE
     }
@@ -1041,6 +1052,18 @@ class FloatingQuizService : Service() {
         val token = prefs.apiToken
         serviceScope.launch {
             apiClient.warmupModel(url, token, modelId)
+        }
+    }
+
+    private fun triggerBackgroundModelSync() {
+        val url = prefs.serverUrl
+        val token = prefs.apiToken
+        serviceScope.launch {
+            val res = apiClient.testConnection(url, token)
+            if (res.ok && res.models.isNotEmpty()) {
+                prefs.saveModels(res.models)
+                mainHandler.post { refreshModelBadgeAndChips() }
+            }
         }
     }
 
@@ -1343,6 +1366,7 @@ class FloatingQuizService : Service() {
         isAutoPilotPaused = false
         autoPilotRunId += 1
         autoQuestionsCompleted = 0
+        autoActiveUnifiedModelId = prefs.selectedUnifiedModelId
         lastCompletedAutoFp = null
         lastCompletedAutoQuestionNorm = ""
         currentAutoPageFp = null
@@ -1495,48 +1519,200 @@ class FloatingQuizService : Service() {
                 activeFollowupKindLabel = ""
                 activeFollowupUserText = ""
 
-                updateAutoPilotBar("🤖 第 $qNum 题 · AI 解题定位中…")
-                executeSolveRequest(
-                    jpegPages = listOf(frame.jpegBytes),
-                    sessionId = null,
-                    followupText = null,
+                val startModelId = autoActiveUnifiedModelId.ifBlank { prefs.selectedUnifiedModelId }
+                val fallbackQueue = if (prefs.autoFallbackProvider) {
+                    ArrayDeque(
+                        AutoFallbackPlanner.buildFallbackChain(
+                            startUnifiedModelId = startModelId,
+                            serverModels = prefs.getModels(),
+                            serverConfigured = prefs.isSelfHostedConfigured(),
+                            customProviders = prefs.getCustomProviders(),
+                            lastFamilyModels = prefs.getLastFamilyModels()
+                        )
+                    )
+                } else {
+                    ArrayDeque()
+                }
+                val startFamily = AutoFallbackPlanner.classifyFamily(startModelId)
+                val triedTrail = arrayListOf("${startFamily.displayName}(${prefs.activeShortLabelFor(startModelId)})")
+
+                runAutoPilotSolveAttempt(
+                    runId = runId,
+                    qNum = qNum,
+                    jpegBytes = frame.jpegBytes,
                     closeSessionId = prevSessionId,
-                    initialStatus = "全自动第 $qNum 题分析中…",
-                    preserveCollapsed = true,
-                    autoClick = true,
-                    onAutoDone = { result ->
-                        if (!isAutoPilotRunning || runId != autoPilotRunId) return@executeSolveRequest
-                        autoConsecutiveErrors = 0
-                        handleAutoPilotResult(runId, qNum, result)
-                    },
-                    onAutoError = { errMsg ->
-                        if (!isAutoPilotRunning || runId != autoPilotRunId) return@executeSolveRequest
-                        autoConsecutiveErrors += 1
-                        if (autoConsecutiveErrors >= 2) {
-                            stopAutoPilot("连续识别失败（$errMsg），全自动已停止", restoreOverlays = true)
-                        } else {
-                            // Retrying the same question after a transient network error is NOT a page-turn failure
-                            expectingAutoPageTurn = false
-                            updateAutoPilotBar("🤖 重试第 $qNum 题…")
-                            mainHandler.postDelayed({ runAutoPilotCycle(runId, dupRetriesLeft = 0) }, 1500L)
-                        }
-                    }
+                    targetUnifiedModelId = startModelId,
+                    fallbackQueue = fallbackQueue,
+                    triedTrail = triedTrail
                 )
             }
         }, 180L)
     }
 
-    private fun handleAutoPilotResult(runId: Int, qNum: Int, result: SolveResult) {
-        if (expectingAutoPageTurn && prefs.autoStopOnSamePage &&
-            PageChangeDetector.isLikelySameQuestion(
-                lastCompletedAutoQuestionNorm,
-                result.question,
-                currentAutoFrameDiff
-            )
-        ) {
-            stopAutoPilot("检测到仍停留在同一题（可能已到末题），全自动已停止", restoreOverlays = true)
+    private fun runAutoPilotSolveAttempt(
+        runId: Int,
+        qNum: Int,
+        jpegBytes: ByteArray,
+        closeSessionId: String?,
+        targetUnifiedModelId: String,
+        fallbackQueue: ArrayDeque<FallbackCandidate>,
+        triedTrail: MutableList<String>
+    ) {
+        if (!isAutoPilotRunning || runId != autoPilotRunId) return
+        if (isAutoPilotPaused) {
+            pendingAutoResumeAction = {
+                runAutoPilotSolveAttempt(
+                    runId, qNum, jpegBytes, closeSessionId, targetUnifiedModelId, fallbackQueue, triedTrail
+                )
+            }
             return
         }
+
+        val modelShort = prefs.activeShortLabelFor(targetUnifiedModelId)
+        updateAutoPilotBar("🤖 第 $qNum 题 [$modelShort] · AI 解题中…")
+        executeSolveRequest(
+            jpegPages = listOf(jpegBytes),
+            sessionId = null,
+            followupText = null,
+            closeSessionId = closeSessionId,
+            initialStatus = "全自动第 $qNum 题 [$modelShort] 分析中…",
+            preserveCollapsed = true,
+            autoClick = true,
+            overrideUnifiedModelId = targetUnifiedModelId,
+            persistResultOnDone = false,
+            onAutoDone = { result ->
+                if (!isAutoPilotRunning || runId != autoPilotRunId) return@executeSolveRequest
+
+                // Check semantic duplicate-question guard first when AI actually read a question
+                if (expectingAutoPageTurn && prefs.autoStopOnSamePage &&
+                    PageChangeDetector.isLikelySameQuestion(
+                        lastCompletedAutoQuestionNorm,
+                        result.question,
+                        currentAutoFrameDiff
+                    )
+                ) {
+                    handleSolveDone(result, isAutoMode = true, usedUnifiedModelId = targetUnifiedModelId)
+                    stopAutoPilot("检测到仍停留在同一题（可能已到末题），全自动已停止", restoreOverlays = true)
+                    return@executeSolveRequest
+                }
+
+                val assessment = AutoFallbackPlanner.detectRefusalOrUnanswerable(result)
+                when (assessment.action) {
+                    AutoResultAction.PROCEED -> {
+                        autoConsecutiveErrors = 0
+                        // Sticky continuation: keep using the provider that succeeded for subsequent questions
+                        autoActiveUnifiedModelId = targetUnifiedModelId
+                        if (prefs.selectedUnifiedModelId != targetUnifiedModelId) {
+                            prefs.selectedUnifiedModelId = targetUnifiedModelId
+                            refreshModelBadgeAndChips()
+                        }
+                        handleSolveDone(result, isAutoMode = true, usedUnifiedModelId = targetUnifiedModelId)
+                        handleAutoPilotResult(runId, qNum, result)
+                    }
+                    AutoResultAction.STOP_FINISHED -> {
+                        handleSolveDone(result, isAutoMode = true, usedUnifiedModelId = targetUnifiedModelId)
+                        stopAutoPilot("${assessment.reason}，全自动已结束", restoreOverlays = true)
+                    }
+                    AutoResultAction.FALLBACK_RETRY -> {
+                        tryAutoFallbackOrStop(
+                            runId = runId,
+                            qNum = qNum,
+                            jpegBytes = jpegBytes,
+                            failedModelId = targetUnifiedModelId,
+                            reason = assessment.reason,
+                            fallbackQueue = fallbackQueue,
+                            triedTrail = triedTrail,
+                            lastResult = result
+                        )
+                    }
+                }
+            },
+            onAutoError = { errMsg ->
+                if (!isAutoPilotRunning || runId != autoPilotRunId) return@executeSolveRequest
+                if (prefs.autoFallbackProvider && fallbackQueue.isNotEmpty()) {
+                    tryAutoFallbackOrStop(
+                        runId = runId,
+                        qNum = qNum,
+                        jpegBytes = jpegBytes,
+                        failedModelId = targetUnifiedModelId,
+                        reason = errMsg.take(24),
+                        fallbackQueue = fallbackQueue,
+                        triedTrail = triedTrail,
+                        lastResult = null
+                    )
+                    return@executeSolveRequest
+                }
+                autoConsecutiveErrors += 1
+                if (autoConsecutiveErrors >= 2 || triedTrail.size > 1) {
+                    val trailInfo = if (triedTrail.size > 1) "（已尝试 ${triedTrail.joinToString(" → ")}）" else ""
+                    stopAutoPilot("识别失败（$errMsg）$trailInfo，全自动已停止", restoreOverlays = true)
+                } else {
+                    // Retrying the same question after a transient network error is NOT a page-turn failure
+                    expectingAutoPageTurn = false
+                    updateAutoPilotBar("🤖 重试第 $qNum 题…")
+                    mainHandler.postDelayed({ runAutoPilotCycle(runId, dupRetriesLeft = 0) }, 1500L)
+                }
+            }
+        )
+    }
+
+    private fun tryAutoFallbackOrStop(
+        runId: Int,
+        qNum: Int,
+        jpegBytes: ByteArray,
+        failedModelId: String,
+        reason: String,
+        fallbackQueue: ArrayDeque<FallbackCandidate>,
+        triedTrail: MutableList<String>,
+        lastResult: SolveResult?
+    ) {
+        if (!isAutoPilotRunning || runId != autoPilotRunId) return
+        if (prefs.autoFallbackProvider && fallbackQueue.isNotEmpty()) {
+            val next = fallbackQueue.removeFirst()
+            val failedFam = AutoFallbackPlanner.classifyFamily(failedModelId)
+            triedTrail.add(next.displayTag)
+
+            // Guide and update active provider immediately so badge & subsequent questions continue cleanly
+            autoActiveUnifiedModelId = next.unifiedModelId
+            prefs.selectedUnifiedModelId = next.unifiedModelId
+            refreshModelBadgeAndChips()
+
+            val shortReason = if (reason.length <= 10) reason else reason.take(9) + "…"
+            updateAutoPilotBar("🔄 ${failedFam.displayName} $shortReason → 切 ${next.displayTag}…")
+            Toast.makeText(
+                this,
+                "${failedFam.displayName}（$reason），自动切换至 ${next.displayTag}",
+                Toast.LENGTH_SHORT
+            ).show()
+
+            mainHandler.postDelayed({
+                runAutoPilotSolveAttempt(
+                    runId = runId,
+                    qNum = qNum,
+                    jpegBytes = jpegBytes,
+                    closeSessionId = null,
+                    targetUnifiedModelId = next.unifiedModelId,
+                    fallbackQueue = fallbackQueue,
+                    triedTrail = triedTrail
+                )
+            }, 350L)
+            return
+        }
+
+        if (lastResult != null) {
+            handleSolveDone(lastResult, isAutoMode = true, usedUnifiedModelId = failedModelId)
+        }
+        val hasCustom = prefs.getCustomProviders().any { it.enabled && it.apiKey.isNotBlank() }
+        val customNote = if (prefs.autoFallbackProvider && !hasCustom) "（未配置自定义 API）" else ""
+        val msg = if (triedTrail.size > 1) {
+            "已尝试 ${triedTrail.joinToString(" → ")}$customNote，均$reason，全自动已停止"
+        } else {
+            "$reason$customNote，全自动已停止"
+        }
+        stopAutoPilot(msg, restoreOverlays = true)
+    }
+
+    private fun handleAutoPilotResult(runId: Int, qNum: Int, result: SolveResult) {
         currentAutoQuestionNorm = PageChangeDetector.normalizeQuestion(result.question)
 
         val plan = result.autoClick
@@ -2391,6 +2567,8 @@ class FloatingQuizService : Service() {
         initialStatus: String,
         preserveCollapsed: Boolean,
         autoClick: Boolean,
+        overrideUnifiedModelId: String? = null,
+        persistResultOnDone: Boolean = true,
         onAutoDone: ((SolveResult) -> Unit)? = null,
         onAutoError: ((String) -> Unit)? = null
     ) {
@@ -2403,8 +2581,9 @@ class FloatingQuizService : Service() {
             lastRequestFirstImage = jpegPages.first()
         }
 
-        val customProvider = prefs.getActiveCustomProvider()
-        val model = prefs.getActiveModelId()
+        val targetUnifiedId = overrideUnifiedModelId?.takeIf { it.isNotBlank() } ?: prefs.selectedUnifiedModelId
+        val route = prefs.resolveRoute(targetUnifiedId)
+        val modelShort = prefs.activeShortLabelFor(targetUnifiedId)
         val screenW = captureManager.displayWidth
         val screenH = captureManager.displayHeight
 
@@ -2415,7 +2594,7 @@ class FloatingQuizService : Service() {
                         tvStageStatus.text = message
                     }
                     if (isAutoPilotRunning && onAutoDone != null) {
-                        updateAutoPilotBar("🤖 第 ${autoQuestionsCompleted + 1} 题 · $message")
+                        updateAutoPilotBar("🤖 第 ${autoQuestionsCompleted + 1} 题 [$modelShort] · $message")
                     }
                 }
             }
@@ -2431,7 +2610,9 @@ class FloatingQuizService : Service() {
 
             override fun onDone(result: SolveResult) {
                 mainHandler.post {
-                    handleSolveDone(result, isAutoMode = autoClick)
+                    if (persistResultOnDone) {
+                        handleSolveDone(result, isAutoMode = autoClick, usedUnifiedModelId = targetUnifiedId)
+                    }
                     onAutoDone?.invoke(result)
                 }
             }
@@ -2451,45 +2632,48 @@ class FloatingQuizService : Service() {
             }
         }
 
-        if (customProvider != null) {
-            solveJob = serviceScope.launch {
-                directClient.solveBlocking(
-                    profile = customProvider,
-                    modelId = model,
-                    jpegPages = jpegPages,
-                    sessionId = sessionId,
-                    followupText = followupText,
-                    closeSessionId = closeSessionId,
-                    autoClick = autoClick,
-                    screenWidth = screenW,
-                    screenHeight = screenH,
-                    listener = listener
-                )
+        when (route) {
+            is SolveRoute.CustomApi -> {
+                solveJob = serviceScope.launch {
+                    directClient.solveBlocking(
+                        profile = route.profile,
+                        modelId = route.rawModelId,
+                        jpegPages = jpegPages,
+                        sessionId = sessionId,
+                        followupText = followupText,
+                        closeSessionId = closeSessionId,
+                        autoClick = autoClick,
+                        screenWidth = screenW,
+                        screenHeight = screenH,
+                        listener = listener
+                    )
+                }
             }
-        } else {
-            val url = prefs.serverUrl
-            val token = prefs.apiToken
-            val bridgeGroup = prefs.bridgeGroupId
-            val bridgeMode = prefs.bridgeMode
-            val allowTools = prefs.allowTools
+            is SolveRoute.SelfHosted -> {
+                val url = prefs.serverUrl
+                val token = prefs.apiToken
+                val bridgeGroup = prefs.bridgeGroupId
+                val bridgeMode = prefs.bridgeMode
+                val allowTools = prefs.allowTools
 
-            solveJob = serviceScope.launch {
-                apiClient.solveBlocking(
-                    serverUrl = url,
-                    token = token,
-                    model = model,
-                    bridgeGroupId = bridgeGroup,
-                    bridgeMode = bridgeMode,
-                    jpegPages = jpegPages,
-                    sessionId = sessionId,
-                    followupText = followupText,
-                    closeSessionId = closeSessionId,
-                    allowTools = allowTools,
-                    autoClick = autoClick,
-                    screenWidth = screenW,
-                    screenHeight = screenH,
-                    listener = listener
-                )
+                solveJob = serviceScope.launch {
+                    apiClient.solveBlocking(
+                        serverUrl = url,
+                        token = token,
+                        model = route.serverModelId,
+                        bridgeGroupId = bridgeGroup,
+                        bridgeMode = bridgeMode,
+                        jpegPages = jpegPages,
+                        sessionId = sessionId,
+                        followupText = followupText,
+                        closeSessionId = closeSessionId,
+                        allowTools = allowTools,
+                        autoClick = autoClick,
+                        screenWidth = screenW,
+                        screenHeight = screenH,
+                        listener = listener
+                    )
+                }
             }
         }
     }
@@ -2529,9 +2713,18 @@ class FloatingQuizService : Service() {
         paneError.visibility = View.GONE
     }
 
-    private fun handleSolveDone(res: SolveResult, isAutoMode: Boolean) {
+    private fun handleSolveDone(
+        res: SolveResult,
+        isAutoMode: Boolean,
+        usedUnifiedModelId: String = prefs.selectedUnifiedModelId
+    ) {
         if (res.sessionId.isNotBlank()) {
             currentSessionId = res.sessionId
+        }
+        val effectiveUnifiedId = if (usedUnifiedModelId.startsWith(ProviderProfile.CUSTOM_PREFIX)) {
+            usedUnifiedModelId
+        } else {
+            res.model.ifBlank { usedUnifiedModelId }
         }
         val isFollowup = res.isFollowup && sessionTurns.isNotEmpty()
         if (!isFollowup) {
@@ -2551,7 +2744,7 @@ class FloatingQuizService : Service() {
                 turnIndex = turnIdx,
                 kindLabel = if (isFollowup) activeFollowupKindLabel.ifBlank { "追问" } else "首轮",
                 userText = if (isFollowup) activeFollowupUserText else "",
-                model = res.model,
+                model = effectiveUnifiedId,
                 question = res.question,
                 answer = res.answer,
                 explanation = res.explanation,
@@ -2566,6 +2759,7 @@ class FloatingQuizService : Service() {
         persistToLocalHistory(
             isFollowup = isFollowup,
             res = res,
+            effectiveUnifiedId = effectiveUnifiedId,
             combinedExp = combinedExp,
             questionText = currentQuestionText,
             followupCount = (sessionTurns.size - 1).coerceAtLeast(0),
@@ -2578,13 +2772,14 @@ class FloatingQuizService : Service() {
     private fun persistToLocalHistory(
         isFollowup: Boolean,
         res: SolveResult,
+        effectiveUnifiedId: String,
         combinedExp: String,
         questionText: String,
         followupCount: Int,
         isAutoMode: Boolean
     ) {
-        val providerName = prefs.getActiveProviderName()
-        val modelLabel = prefs.activeShortLabelFor(res.model)
+        val providerName = prefs.getActiveProviderName(effectiveUnifiedId)
+        val modelLabel = prefs.activeShortLabelFor(effectiveUnifiedId)
         val bridgeRef = res.bridge?.ref.orEmpty()
         val thumbSrc = if (!isFollowup) lastRequestFirstImage else null
 
@@ -2593,7 +2788,7 @@ class FloatingQuizService : Service() {
                 if (!isFollowup || currentHistoryRecordId <= 0L) {
                     val newId = historyStore.insertRecord(
                         providerName = providerName,
-                        modelId = res.model,
+                        modelId = effectiveUnifiedId,
                         modelLabel = modelLabel,
                         question = questionText,
                         answer = res.answer,
@@ -2673,9 +2868,9 @@ class FloatingQuizService : Service() {
             btnToggleQuestion.visibility = View.GONE
         }
 
-        val customProv = prefs.getActiveCustomProvider()
+        val usedRoute = prefs.resolveRoute(latest.model)
         tvBridgeStatus.text = when {
-            customProv != null -> "✓ 直连 ${customProv.name} · 已存本机历史记录"
+            usedRoute is SolveRoute.CustomApi -> "✓ 直连 ${usedRoute.profile.name} · 已存本机历史记录"
             bridge == null -> "✓ 已存本机历史记录（未返回 Bridge 信息）"
             bridge.ok -> {
                 val noPart = if (bridge.questionNo > 0) "第${bridge.questionNo}题" else ""
@@ -2754,6 +2949,12 @@ class FloatingQuizService : Service() {
         }
     }
 
+    private fun refreshModelListInternal() {
+        mainHandler.post {
+            refreshModelBadgeAndChips()
+        }
+    }
+
     override fun onDestroy() {
         isRunning = false
         if (activeInstance === this) {
@@ -2762,7 +2963,7 @@ class FloatingQuizService : Service() {
         val sidToClose = currentSessionId
         if (!sidToClose.isNullOrBlank()) {
             directClient.closeSession(sidToClose)
-            if (prefs.getActiveCustomProvider() == null) {
+            if (prefs.isSelfHostedConfigured()) {
                 val url = prefs.serverUrl
                 val token = prefs.apiToken
                 Thread {
@@ -2819,12 +3020,16 @@ class FloatingQuizService : Service() {
             activeInstance?.setTemporarilyHiddenInternal(hidden)
         }
 
-        fun refreshQuickDockVisibility(show: Boolean) {
+        fun refreshQuickDockVisibility(@Suppress("UNUSED_PARAMETER") show: Boolean) {
             activeInstance?.refreshQuickDockConfigInternal()
         }
 
         fun refreshQuickDockConfig() {
             activeInstance?.refreshQuickDockConfigInternal()
+        }
+
+        fun refreshModelList() {
+            activeInstance?.refreshModelListInternal()
         }
 
         private val PREFIX_STRIP_RE = Regex("^(?:答案|正确答案|最终答案|选|选择|选项)\\s*[:：为是]?\\s*")

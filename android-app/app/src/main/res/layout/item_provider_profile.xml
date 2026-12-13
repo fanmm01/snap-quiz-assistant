@@ -20,7 +20,7 @@
             android:layout_weight="1"
             android:text="Provider"
             android:textColor="#F8FAFC"
-            android:textSize="15sp"
+            android:textSize="14.5sp"
             android:textStyle="bold" />
 
         <TextView
@@ -30,11 +30,10 @@
             android:background="@drawable/bg_pill_model_active"
             android:paddingHorizontal="8dp"
             android:paddingVertical="3dp"
-            android:text="当前使用"
+            android:text="已纳入列表 ✓"
             android:textColor="#FFFFFF"
-            android:textSize="11sp"
-            android:textStyle="bold"
-            android:visibility="gone" />
+            android:textSize="10.5sp"
+            android:textStyle="bold" />
     </LinearLayout>
 
     <TextView
@@ -47,45 +46,59 @@
         android:textSize="12sp" />
 
     <LinearLayout
+        android:id="@+id/boxProvActions"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="10dp"
         android:orientation="horizontal">
 
         <TextView
+            android:id="@+id/btnProvToggleEnabled"
+            android:layout_width="wrap_content"
+            android:layout_height="30dp"
+            android:background="@drawable/bg_pill_model_active"
+            android:gravity="center"
+            android:paddingHorizontal="10dp"
+            android:text="✓ 已启用"
+            android:textColor="#FFFFFF"
+            android:textSize="11.5sp"
+            android:textStyle="bold" />
+
+        <TextView
             android:id="@+id/btnProvUse"
             android:layout_width="wrap_content"
-            android:layout_height="32dp"
+            android:layout_height="30dp"
+            android:layout_marginStart="6dp"
             android:background="@drawable/bg_btn_next"
             android:gravity="center"
-            android:paddingHorizontal="12dp"
-            android:text="切换使用"
+            android:paddingHorizontal="10dp"
+            android:text="设为当前"
             android:textColor="#FFFFFF"
-            android:textSize="12sp"
+            android:textSize="11.5sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/btnProvEdit"
             android:layout_width="wrap_content"
-            android:layout_height="32dp"
-            android:layout_marginStart="8dp"
+            android:layout_height="30dp"
+            android:layout_marginStart="6dp"
             android:background="@drawable/bg_btn_secondary"
             android:gravity="center"
-            android:paddingHorizontal="12dp"
-            android:text="编辑 / 拉取模型"
+            android:paddingHorizontal="10dp"
+            android:text="编辑"
             android:textColor="#E2E8F0"
-            android:textSize="12sp" />
+            android:textSize="11.5sp" />
 
         <TextView
             android:id="@+id/btnProvDelete"
             android:layout_width="wrap_content"
-            android:layout_height="32dp"
-            android:layout_marginStart="8dp"
+            android:layout_height="30dp"
+            android:layout_marginStart="6dp"
             android:background="@drawable/bg_btn_danger"
             android:gravity="center"
-            android:paddingHorizontal="12dp"
+            android:paddingHorizontal="10dp"
             android:text="删除"
             android:textColor="#FEE2E2"
-            android:textSize="12sp" />
+            android:textSize="11.5sp" />
     </LinearLayout>
 </LinearLayout>
