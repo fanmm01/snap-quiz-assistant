@@ -27,13 +27,13 @@
                 android:textStyle="bold" />
 
             <TextView
-                android:id="@+id/tvModelPill"
+                android:id="@+id/tvVersionPill"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:background="@drawable/bg_badge_model"
                 android:paddingHorizontal="10dp"
                 android:paddingVertical="4dp"
-                android:text="Neon 中"
+                android:text="v1.1.0"
                 android:textColor="#EFF6FF"
                 android:textSize="12sp"
                 android:textStyle="bold" />
@@ -43,7 +43,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="截屏上传至远端 agy（gemini-4-neon-medium）在线解答，并自动归档至 logai Bridge"
+            android:text="截屏上传至远端常驻 agy 引擎在线解答，悬浮窗快捷切模型，自动归档至 logai Bridge"
             android:textColor="#94A3B8"
             android:textSize="13sp" />
 
@@ -59,7 +59,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="服务端连接"
+                android:text="服务端与模型配置"
                 android:textColor="#E2E8F0"
                 android:textSize="15sp"
                 android:textStyle="bold" />
@@ -112,21 +112,18 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
-                android:text="答题模型（服务端已限定为 Neon 中）"
+                android:text="答题模型（支持切换，悬浮窗内也可随时切换）"
                 android:textColor="#94A3B8"
                 android:textSize="12sp" />
 
-            <TextView
-                android:id="@+id/tvModelValue"
+            <Spinner
+                android:id="@+id/spModel"
                 android:layout_width="match_parent"
-                android:layout_height="42dp"
+                android:layout_height="44dp"
                 android:layout_marginTop="4dp"
                 android:background="@drawable/bg_input"
-                android:gravity="center_vertical"
-                android:paddingHorizontal="12dp"
-                android:text="gemini-4-neon-medium (Gemini 4 Neon Medium)"
-                android:textColor="#93C5FD"
-                android:textSize="13sp" />
+                android:paddingHorizontal="8dp"
+                android:popupBackground="#1E293B" />
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -140,11 +137,11 @@
                     android:layout_width="wrap_content"
                     android:layout_height="40dp"
                     android:background="@drawable/bg_btn_secondary"
-                    android:paddingHorizontal="16dp"
-                    android:text="测试连接"
+                    android:paddingHorizontal="14dp"
+                    android:text="测试连接 / 同步模型"
                     android:textAllCaps="false"
                     android:textColor="#F8FAFC"
-                    android:textSize="13sp" />
+                    android:textSize="12.5sp" />
 
                 <TextView
                     android:id="@+id/tvConnStatus"
@@ -227,7 +224,7 @@
             </RadioGroup>
         </LinearLayout>
 
-        <!-- Permissions Card -->
+        <!-- Permissions & Update Card -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -239,7 +236,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="权限状态"
+                android:text="权限与版本更新"
                 android:textColor="#E2E8F0"
                 android:textSize="15sp"
                 android:textStyle="bold" />
@@ -299,6 +296,34 @@
                     android:textColor="#F8FAFC"
                     android:textSize="12sp" />
             </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tvUpdateStatus"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="版本检测：启动时自动检查"
+                    android:textColor="#94A3B8"
+                    android:textSize="12.5sp" />
+
+                <Button
+                    android:id="@+id/btnCheckUpdate"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:paddingHorizontal="12dp"
+                    android:text="检查更新"
+                    android:textAllCaps="false"
+                    android:textColor="#F8FAFC"
+                    android:textSize="12sp" />
+            </LinearLayout>
         </LinearLayout>
 
         <!-- Primary Launch / Stop Buttons -->
@@ -329,7 +354,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="提示：点击开启后系统会弹出一次录屏授权（Android 14+ 请选“整个屏幕”），授权一次即可连续点击「开始 / 下一题」无需重复弹窗。"
+            android:text="提示：授权一次录屏权限即可连续刷题；收起浮球后得出答案会自动变为绿底选项，点击即可展开看解析；点击悬浮窗顶栏模型徽标可随时切换模型。"
             android:textColor="#64748B"
             android:textSize="12sp" />
 

@@ -4,18 +4,22 @@
     android:layout_width="wrap_content"
     android:layout_height="wrap_content">
 
-    <!-- Collapsed Mini Bubble -->
+    <!-- Collapsed Mini Bubble (Blue '题' -> Sky '…' -> Green Answer Option) -->
     <FrameLayout
         android:id="@+id/bubbleContainer"
-        android:layout_width="52dp"
-        android:layout_height="52dp"
+        android:layout_width="54dp"
+        android:layout_height="54dp"
         android:background="@drawable/bg_bubble"
         android:visibility="gone">
 
         <TextView
+            android:id="@+id/tvBubbleLabel"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
+            android:ellipsize="end"
             android:gravity="center"
+            android:maxLines="2"
+            android:padding="4dp"
             android:text="题"
             android:textColor="#FFFFFF"
             android:textSize="18sp"
@@ -54,11 +58,11 @@
                 android:layout_height="wrap_content"
                 android:layout_marginStart="6dp"
                 android:background="@drawable/bg_badge_model"
-                android:paddingHorizontal="7dp"
-                android:paddingVertical="2dp"
-                android:text="Neon中"
+                android:paddingHorizontal="8dp"
+                android:paddingVertical="3dp"
+                android:text="Neon中 ▾"
                 android:textColor="#EFF6FF"
-                android:textSize="10sp"
+                android:textSize="11sp"
                 android:textStyle="bold" />
 
             <View
@@ -90,6 +94,22 @@
                 android:textStyle="bold" />
         </LinearLayout>
 
+        <!-- Inline Quick Model Picker (toggled by clicking tvFloatModel) -->
+        <HorizontalScrollView
+            android:id="@+id/paneModelPicker"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:scrollbars="none"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:id="@+id/modelChipRow"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal" />
+        </HorizontalScrollView>
+
         <!-- State 1: IDLE -->
         <LinearLayout
             android:id="@+id/paneIdle"
@@ -101,7 +121,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="拖动标题栏可移动位置，切到题目页后点击开始截屏答题"
+                android:text="拖动标题栏可移动，点模型徽标可切换模型，切到题目页后点击开始"
                 android:textColor="#94A3B8"
                 android:textSize="12sp" />
 

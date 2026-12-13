@@ -27,6 +27,8 @@ data class SolveResult(
     val explanation: String,
     val rawText: String,
     val durationSeconds: Double,
+    val warmHit: Boolean,
+    val workerTurn: Int,
     val bridge: BridgeInfo?
 )
 
@@ -34,7 +36,7 @@ data class ModelsTestResult(
     val ok: Boolean,
     val message: String,
     val defaultModel: String? = null,
-    val modelLabel: String? = null
+    val models: List<ModelOption> = emptyList()
 )
 
 interface SolveStreamListener {
@@ -57,7 +59,9 @@ class ApiClient {
 
     fun testConnection(serverUrl: String, token: String): ModelsTestResult {
         val base = serverUrl.trim().trimEnd('/')
-        if (base.isEmpty()) return ModelsTestResult(false, "请填写服务器地址")
+        if (base.isEmpty() || base.contains("YOUR_SERVER_IP")) {
+            return ModelsTestResult(false, "请先填写有效的服务器地址")
+        }
 
         var conn: HttpURLConnection? = null
         return try {
@@ -80,20 +84,62 @@ class ApiClient {
                 val json = JSONObject(body)
                 val defModel = json.optString("default_model", BuildConfig.DEFAULT_MODEL)
                 val modelsArr = json.optJSONArray("models")
-                val label = if (modelsArr != null && modelsArr.length() > 0) {
-                    modelsArr.getJSONObject(0).optString("label", defModel)
-                } else {
-                    defModel
+                val parsedModels = ArrayList<ModelOption>()
+                if (modelsArr != null) {
+                    for (i in 0 until modelsArr.length()) {
+                        val m = modelsArr.getJSONObject(i)
+                        val mid = m.optString("id", "").trim()
+                        if (mid.isNotEmpty()) {
+                            parsedModels.add(
+                                ModelOption(
+                                    id = mid,
+                                    label = m.optString("label", mid),
+                                    shortLabel = m.optString("short_label", Prefs.fallbackShortLabel(mid))
+                                )
+                            )
+                        }
+                    }
                 }
                 ModelsTestResult(
                     ok = true,
-                    message = "连接成功 · 模型: $label",
+                    message = "连接成功 · 已同步 ${parsedModels.size} 个模型",
                     defaultModel = defModel,
-                    modelLabel = label
+                    models = parsedModels
                 )
             }
         } catch (e: Throwable) {
             ModelsTestResult(false, "无法连接服务器: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /**
+     * Fire-and-forget warmup request so the server pre-spawns the selected agy worker
+     * while the user switches to their quiz app.
+     */
+    fun warmupModel(serverUrl: String, token: String, model: String) {
+        val base = serverUrl.trim().trimEnd('/')
+        if (base.isEmpty() || base.contains("YOUR_SERVER_IP")) return
+        var conn: HttpURLConnection? = null
+        try {
+            val payload = JSONObject().put("model", model).toString().toByteArray(StandardCharsets.UTF_8)
+            conn = (URL("$base/api/warmup").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 5000
+                readTimeout = 8000
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                if (token.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+            }
+            conn.outputStream.use { it.write(payload) }
+            conn.responseCode
+        } catch (_: Throwable) {
         } finally {
             try {
                 conn?.disconnect()
@@ -213,6 +259,8 @@ class ApiClient {
                                             explanation = obj.optString("explanation", ""),
                                             rawText = obj.optString("raw_text", ""),
                                             durationSeconds = obj.optDouble("duration_seconds", 0.0),
+                                            warmHit = obj.optBoolean("warm_hit", false),
+                                            workerTurn = obj.optInt("worker_turn", 1),
                                             bridge = bridgeInfo
                                         )
                                     )
@@ -233,7 +281,6 @@ class ApiClient {
             }
         } catch (e: Throwable) {
             if (activeConnection.get() == null) {
-                // Intentionally cancelled by user
                 return
             }
             listener.onError("网络请求异常: ${e.message ?: e.javaClass.simpleName}")

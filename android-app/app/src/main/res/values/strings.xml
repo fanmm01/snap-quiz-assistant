@@ -3,5 +3,5 @@
     <string name="app_name">SnapQuiz 悬浮答题</string>
     <string name="notif_channel_name">悬浮窗答题服务</string>
     <string name="notif_title">SnapQuiz 悬浮答题运行中</string>
-    <string name="notif_text">点击悬浮窗开始截屏分析（模型: Neon 中）</string>
+    <string name="notif_text">点击悬浮窗开始截屏分析（支持快捷切换模型）</string>
 </resources>

@@ -2,6 +2,7 @@ package com.snapquiz.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -11,21 +12,31 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.View
+import android.view.ViewGroup
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.RadioButton
 import android.widget.RadioGroup
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -33,9 +44,10 @@ class MainActivity : AppCompatActivity() {
     private val apiClient = ApiClient()
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
+    private lateinit var tvVersionPill: TextView
     private lateinit var etServerUrl: EditText
     private lateinit var etApiToken: EditText
-    private lateinit var tvModelValue: TextView
+    private lateinit var spModel: Spinner
     private lateinit var tvConnStatus: TextView
     private lateinit var etBridgeGroup: EditText
     private lateinit var rgBridgeMode: RadioGroup
@@ -45,12 +57,28 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnGrantOverlay: Button
     private lateinit var tvNotifStatus: TextView
     private lateinit var btnGrantNotif: Button
+    private lateinit var tvUpdateStatus: TextView
+    private lateinit var btnCheckUpdate: Button
     private lateinit var btnStartOverlay: Button
     private lateinit var btnStopOverlay: Button
+
+    private var currentModels: List<ModelOption> = emptyList()
+    private var suppressSpinnerCallback = false
+    private var pendingInstallApk: File? = null
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { refreshPermissionState() }
+
+    private val installPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val apk = pendingInstallApk
+        if (apk != null && apk.exists() && packageManager.canRequestPackageInstalls()) {
+            pendingInstallApk = null
+            launchApkInstaller(apk)
+        }
+    }
 
     private val screenCaptureLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -74,9 +102,10 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         prefs = Prefs(this)
 
+        tvVersionPill = findViewById(R.id.tvVersionPill)
         etServerUrl = findViewById(R.id.etServerUrl)
         etApiToken = findViewById(R.id.etApiToken)
-        tvModelValue = findViewById(R.id.tvModelValue)
+        spModel = findViewById(R.id.spModel)
         tvConnStatus = findViewById(R.id.tvConnStatus)
         etBridgeGroup = findViewById(R.id.etBridgeGroup)
         rgBridgeMode = findViewById(R.id.rgBridgeMode)
@@ -86,19 +115,22 @@ class MainActivity : AppCompatActivity() {
         btnGrantOverlay = findViewById(R.id.btnGrantOverlay)
         tvNotifStatus = findViewById(R.id.tvNotifStatus)
         btnGrantNotif = findViewById(R.id.btnGrantNotif)
+        tvUpdateStatus = findViewById(R.id.tvUpdateStatus)
+        btnCheckUpdate = findViewById(R.id.btnCheckUpdate)
         btnStartOverlay = findViewById(R.id.btnStartOverlay)
         btnStopOverlay = findViewById(R.id.btnStopOverlay)
 
-        // Load saved preferences
+        tvVersionPill.text = "v${BuildConfig.VERSION_NAME}"
         etServerUrl.setText(prefs.serverUrl)
         etApiToken.setText(prefs.apiToken)
-        tvModelValue.text = "${prefs.modelId} (Gemini 4 Neon 中)"
         etBridgeGroup.setText(prefs.bridgeGroupId)
         if (prefs.bridgeMode == "new") {
             rbModeNew.isChecked = true
         } else {
             rbModeAppend.isChecked = true
         }
+
+        bindModelSpinner(prefs.getModels(), prefs.modelId)
 
         findViewById<Button>(R.id.btnTestConn).setOnClickListener {
             saveInputs()
@@ -117,6 +149,11 @@ class MainActivity : AppCompatActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
+        }
+
+        btnCheckUpdate.setOnClickListener {
+            saveInputs()
+            runUpdateCheck(silent = false)
         }
 
         btnStartOverlay.setOnClickListener {
@@ -139,11 +176,16 @@ class MainActivity : AppCompatActivity() {
             startService(stopIntent)
             Toast.makeText(this, "已关闭悬浮窗服务", Toast.LENGTH_SHORT).show()
         }
+
+        // Silent background update check on app launch
+        runUpdateCheck(silent = true)
     }
 
     override fun onResume() {
         super.onResume()
         refreshPermissionState()
+        // Reflect any model changes made inside the floating window
+        bindModelSpinner(prefs.getModels(), prefs.modelId)
     }
 
     override fun onPause() {
@@ -156,11 +198,61 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun bindModelSpinner(models: List<ModelOption>, selectedId: String) {
+        val list = if (models.isNotEmpty()) models else Prefs.DEFAULT_MODELS
+        currentModels = list
+        val labels = list.map { it.label }
+
+        val adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, labels) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = super.getView(position, convertView, parent) as TextView
+                v.setTextColor(0xFF93C5FD.toInt())
+                v.textSize = 13.5f
+                return v
+            }
+
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = super.getDropDownView(position, convertView, parent) as TextView
+                v.setTextColor(0xFFF8FAFC.toInt())
+                v.setBackgroundColor(0xFF1E293B.toInt())
+                v.setPadding(28, 24, 28, 24)
+                v.textSize = 13.5f
+                return v
+            }
+        }
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+
+        suppressSpinnerCallback = true
+        spModel.adapter = adapter
+        val idx = list.indexOfFirst { it.id == selectedId }.let { if (it >= 0) it else 0 }
+        spModel.setSelection(idx, false)
+        suppressSpinnerCallback = false
+
+        spModel.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressSpinnerCallback) return
+                val picked = currentModels.getOrNull(position) ?: return
+                if (prefs.modelId != picked.id) {
+                    prefs.modelId = picked.id
+                    val url = etServerUrl.text.toString()
+                    val token = etApiToken.text.toString()
+                    uiScope.launch(Dispatchers.IO) {
+                        apiClient.warmupModel(url, token, picked.id)
+                    }
+                }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+    }
+
     private fun saveInputs() {
         prefs.serverUrl = etServerUrl.text.toString()
         prefs.apiToken = etApiToken.text.toString()
         prefs.bridgeGroupId = etBridgeGroup.text.toString().ifBlank { BuildConfig.DEFAULT_BRIDGE_GROUP }
         prefs.bridgeMode = if (rbModeNew.isChecked) "new" else "append"
+        val pos = spModel.selectedItemPosition
+        currentModels.getOrNull(pos)?.let { prefs.modelId = it.id }
     }
 
     private fun refreshPermissionState() {
@@ -208,8 +300,16 @@ class MainActivity : AppCompatActivity() {
                 apiClient.testConnection(url, token)
             }
             if (res.ok) {
-                res.defaultModel?.let { prefs.modelId = it }
-                tvModelValue.text = "${prefs.modelId} (${res.modelLabel ?: "Neon 中"})"
+                if (res.models.isNotEmpty()) {
+                    prefs.saveModels(res.models)
+                    val target = if (res.models.any { it.id == prefs.modelId }) {
+                        prefs.modelId
+                    } else {
+                        res.defaultModel ?: res.models.first().id
+                    }
+                    prefs.modelId = target
+                    bindModelSpinner(res.models, target)
+                }
                 tvConnStatus.text = "✓ ${res.message}"
                 tvConnStatus.setTextColor(0xFF4ADE80.toInt())
             } else {
@@ -217,5 +317,155 @@ class MainActivity : AppCompatActivity() {
                 tvConnStatus.setTextColor(0xFFFCA5A5.toInt())
             }
         }
+    }
+
+    private fun runUpdateCheck(silent: Boolean) {
+        if (!silent) {
+            tvUpdateStatus.text = "正在检查更新…"
+            tvUpdateStatus.setTextColor(0xFF38BDF8.toInt())
+            btnCheckUpdate.isEnabled = false
+        }
+        val url = prefs.serverUrl
+        val token = prefs.apiToken
+        uiScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                UpdateChecker.checkLatest(url, token)
+            }
+            btnCheckUpdate.isEnabled = true
+            when (res) {
+                is UpdateCheckResult.UpdateAvailable -> {
+                    tvUpdateStatus.text = "发现新版本 v${res.info.versionName}（${res.info.sourceName}）"
+                    tvUpdateStatus.setTextColor(0xFF4ADE80.toInt())
+                    showUpdateDialog(res.info)
+                }
+                is UpdateCheckResult.UpToDate -> {
+                    tvUpdateStatus.text = "已是最新版本 v${res.currentVersion}（来源: ${res.sourceName}）"
+                    tvUpdateStatus.setTextColor(0xFF94A3B8.toInt())
+                    if (!silent) {
+                        Toast.makeText(this@MainActivity, "当前已是最新版本 v${res.currentVersion}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                is UpdateCheckResult.Failed -> {
+                    if (!silent) {
+                        tvUpdateStatus.text = "检查更新失败: ${res.error.take(60)}"
+                        tvUpdateStatus.setTextColor(0xFFFCA5A5.toInt())
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showUpdateDialog(info: UpdateInfo) {
+        if (isFinishing || isDestroyed) return
+        val sizeText = if (info.sizeBytes > 0) {
+            String.format(Locale.US, "%.2f MB", info.sizeBytes / (1024.0 * 1024.0))
+        } else {
+            "未知大小"
+        }
+        val msg = buildString {
+            append("当前版本：v${BuildConfig.VERSION_NAME}\n")
+            append("最新版本：v${info.versionName}（$sizeText）\n")
+            append("更新来源：${info.sourceName}\n")
+            if (info.releaseNotes.isNotBlank()) {
+                append("\n更新内容：\n")
+                append(info.releaseNotes.trim())
+            }
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("发现新版本 v${info.versionName}")
+            .setMessage(msg)
+            .setPositiveButton("立即下载更新") { _, _ ->
+                startDownloadAndInstall(info)
+            }
+            .setNegativeButton("稍后", null)
+            .show()
+    }
+
+    private fun startDownloadAndInstall(info: UpdateInfo) {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(56, 36, 56, 24)
+        }
+        val tvProgress = TextView(this).apply {
+            text = "正在连接下载…"
+            textSize = 13.5f
+        }
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = false
+            max = 100
+            progress = 0
+        }
+        container.addView(tvProgress)
+        container.addView(bar)
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("正在下载 v${info.versionName}")
+            .setView(container)
+            .setCancelable(false)
+            .show()
+
+        val token = prefs.apiToken
+        uiScope.launch {
+            try {
+                val apkFile = withContext(Dispatchers.IO) {
+                    UpdateChecker.downloadApk(this@MainActivity, info, token) { done, total ->
+                        runOnUiThread {
+                            if (total > 0) {
+                                val pct = ((done * 100) / total).toInt().coerceIn(0, 100)
+                                bar.isIndeterminate = false
+                                bar.progress = pct
+                                tvProgress.text = String.format(
+                                    Locale.US,
+                                    "已下载 %d%% (%.2f / %.2f MB)",
+                                    pct,
+                                    done / (1024.0 * 1024.0),
+                                    total / (1024.0 * 1024.0)
+                                )
+                            } else {
+                                bar.isIndeterminate = true
+                                tvProgress.text = String.format(
+                                    Locale.US,
+                                    "已下载 %.2f MB…",
+                                    done / (1024.0 * 1024.0)
+                                )
+                            }
+                        }
+                    }
+                }
+                dlg.dismiss()
+                requestInstallApk(apkFile)
+            } catch (e: Throwable) {
+                dlg.dismiss()
+                Toast.makeText(
+                    this@MainActivity,
+                    "下载更新失败: ${e.message ?: e.javaClass.simpleName}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun requestInstallApk(apkFile: File) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            pendingInstallApk = apkFile
+            Toast.makeText(this, "请先开启“允许安装未知应用”开关，开启后将自动继续安装", Toast.LENGTH_LONG).show()
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+            )
+            installPermissionLauncher.launch(intent)
+            return
+        }
+        launchApkInstaller(apkFile)
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
     }
 }

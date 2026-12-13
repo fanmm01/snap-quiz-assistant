@@ -1,4 +1,4 @@
-"""SnapQuiz aiohttp HTTP + SSE server."""
+"""SnapQuiz aiohttp HTTP + SSE server (warm agy pool, multi-model, logai Bridge, app updates)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import asyncio
 import hmac
 import json
 import logging
+import os
+import re
 import sys
 from typing import Any, Dict, Optional
 
@@ -22,6 +24,8 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 logger = logging.getLogger("snapquiz")
+
+_SAFE_APK_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.apk$")
 
 
 def _check_auth(request: web.Request, cfg: ServerConfig) -> bool:
@@ -45,12 +49,14 @@ def _format_sse(event: str, payload: Dict[str, Any]) -> bytes:
 
 async def handle_health(request: web.Request) -> web.Response:
     cfg: ServerConfig = request.app["cfg"]
+    runner: AgyQuizRunner = request.app["runner"]
     return web.json_response(
         {
             "status": "ok",
             "service": "snap-quiz-server",
             "default_model": cfg.default_model,
             "allowed_models": list(cfg.allowed_models),
+            "worker": runner.warm_status(),
         }
     )
 
@@ -59,17 +65,100 @@ async def handle_models(request: web.Request) -> web.Response:
     cfg: ServerConfig = request.app["cfg"]
     if not _check_auth(request, cfg):
         return web.json_response({"status": "error", "error": "unauthorized"}, status=401)
+    runner: AgyQuizRunner = request.app["runner"]
     return web.json_response(
         {
             "status": "ok",
             "default_model": cfg.default_model,
             "models": [
-                {"id": mid, "label": cfg.model_label(mid)}
+                {
+                    "id": mid,
+                    "label": cfg.model_label(mid),
+                    "short_label": cfg.model_short_label(mid),
+                }
                 for mid in cfg.allowed_models
             ],
             "default_bridge_group_id": cfg.default_bridge_group_id,
             "default_bridge_mode": cfg.default_bridge_mode,
+            "worker": runner.warm_status(),
         }
+    )
+
+
+async def handle_warmup(request: web.Request) -> web.Response:
+    cfg: ServerConfig = request.app["cfg"]
+    if not _check_auth(request, cfg):
+        return web.json_response({"status": "error", "error": "unauthorized"}, status=401)
+
+    model = cfg.default_model
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and body.get("model"):
+            model = str(body["model"]).strip()
+    except Exception:
+        pass
+
+    if model not in cfg.allowed_models:
+        return web.json_response(
+            {
+                "status": "error",
+                "error": f"模型 '{model}' 不在允许列表中",
+                "allowed_models": list(cfg.allowed_models),
+            },
+            status=400,
+        )
+
+    runner: AgyQuizRunner = request.app["runner"]
+    try:
+        st = await runner.ensure_warm(model)
+        return web.json_response({"status": "ok", "worker": st})
+    except Exception as exc:
+        logger.warning("warmup failed for model=%s: %s", model, exc)
+        return web.json_response({"status": "error", "error": str(exc)}, status=500)
+
+
+async def handle_app_latest(request: web.Request) -> web.Response:
+    """Return latest Android release metadata from updates/latest.json."""
+    cfg: ServerConfig = request.app["cfg"]
+    if not _check_auth(request, cfg):
+        return web.json_response({"status": "error", "error": "unauthorized"}, status=401)
+
+    meta_path = os.path.join(cfg.updates_dir, "latest.json")
+    if not os.path.isfile(meta_path):
+        return web.json_response(
+            {"status": "ok", "available": False, "message": "服务端暂未发布更新包"},
+        )
+    try:
+        with open(meta_path, "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+        meta["status"] = "ok"
+        meta["available"] = True
+        return web.json_response(meta)
+    except Exception as exc:
+        return web.json_response({"status": "error", "error": f"读取版本信息失败: {exc}"}, status=500)
+
+
+async def handle_app_download(request: web.Request) -> web.StreamResponse:
+    """Serve signed APK from updates_dir with strict filename validation."""
+    cfg: ServerConfig = request.app["cfg"]
+    if not _check_auth(request, cfg):
+        return web.json_response({"status": "error", "error": "unauthorized"}, status=401)
+
+    filename = request.match_info.get("filename", "").strip()
+    if not _SAFE_APK_NAME_RE.match(filename):
+        return web.json_response({"status": "error", "error": "invalid filename"}, status=400)
+
+    target = os.path.realpath(os.path.join(cfg.updates_dir, filename))
+    root = os.path.realpath(cfg.updates_dir)
+    if not target.startswith(root + os.sep) or not os.path.isfile(target):
+        return web.json_response({"status": "error", "error": "apk not found"}, status=404)
+
+    return web.FileResponse(
+        path=target,
+        headers={
+            "Content-Type": "application/vnd.android.package-archive",
+            "Content-Disposition": f'attachment; filename="{filename}"',
+        },
     )
 
 
@@ -134,6 +223,8 @@ async def _parse_solve_multipart(
         elif name == "stream":
             val = (await part.text()).strip().lower()
             stream = val not in ("0", "false", "no")
+        else:
+            await part.release()
 
     if not image_bytes:
         raise web.HTTPBadRequest(
@@ -146,7 +237,7 @@ async def _parse_solve_multipart(
             text=json.dumps(
                 {
                     "status": "error",
-                    "error": f"模型 '{model}' 不在允许列表中（当前限定: {', '.join(cfg.allowed_models)}）",
+                    "error": f"模型 '{model}' 不在允许列表中（允许: {', '.join(cfg.allowed_models)}）",
                     "allowed_models": list(cfg.allowed_models),
                 },
                 ensure_ascii=False,
@@ -154,7 +245,6 @@ async def _parse_solve_multipart(
             content_type="application/json",
         )
 
-    # Validate magic bytes before opening SSE stream
     try:
         detect_image_ext(image_bytes)
     except AgyRunnerError as exc:
@@ -222,9 +312,11 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
             raw_text=final_res["raw_text"],
         )
         logger.info(
-            "solve done model=%s dur=%.2fs bridge_ok=%s ref=%s",
+            "solve done model=%s dur=%.2fs warm=%s turn=%s bridge_ok=%s ref=%s",
             final_res["model"],
             final_res["duration_seconds"],
+            final_res.get("warm_hit"),
+            final_res.get("worker_turn"),
             bridge_info.get("ok"),
             bridge_info.get("ref", ""),
         )
@@ -237,12 +329,13 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
                 "explanation": final_res["explanation"],
                 "raw_text": final_res["raw_text"],
                 "duration_seconds": final_res["duration_seconds"],
+                "warm_hit": final_res.get("warm_hit", False),
+                "worker_turn": final_res.get("worker_turn", 1),
                 "usage": final_res["usage"],
                 "bridge": bridge_info,
             }
         )
 
-    # SSE streaming response
     resp = web.StreamResponse(
         status=200,
         headers={
@@ -289,9 +382,11 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
                 raw_text=final_res["raw_text"],
             )
             logger.info(
-                "solve stream done model=%s dur=%.2fs bridge_ok=%s ref=%s",
+                "solve stream done model=%s dur=%.2fs warm=%s turn=%s bridge_ok=%s ref=%s",
                 final_res["model"],
                 final_res["duration_seconds"],
+                final_res.get("warm_hit"),
+                final_res.get("worker_turn"),
                 bridge_info.get("ok"),
                 bridge_info.get("ref", ""),
             )
@@ -305,13 +400,15 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
                         "explanation": final_res["explanation"],
                         "raw_text": final_res["raw_text"],
                         "duration_seconds": final_res["duration_seconds"],
+                        "warm_hit": final_res.get("warm_hit", False),
+                        "worker_turn": final_res.get("worker_turn", 1),
                         "usage": final_res["usage"],
                         "bridge": bridge_info,
                     },
                 )
             )
     except (ConnectionResetError, asyncio.CancelledError):
-        logger.info("client disconnected during solve; cancelling agy subprocess")
+        logger.info("client disconnected during solve; cancelling agy turn")
     except AgyRunnerError as exc:
         logger.warning("solve stream failed: %s", exc)
         try:
@@ -334,26 +431,44 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
     return resp
 
 
+async def _on_startup(app: web.Application) -> None:
+    runner: AgyQuizRunner = app["runner"]
+    runner.start_background_tasks()
+
+
+async def _on_cleanup(app: web.Application) -> None:
+    runner: AgyQuizRunner = app["runner"]
+    await runner.shutdown()
+
+
 def create_app(cfg: Optional[ServerConfig] = None) -> web.Application:
     cfg = cfg or load_config()
+    os.makedirs(cfg.updates_dir, exist_ok=True)
     app = web.Application(client_max_size=cfg.max_image_bytes + 1024 * 1024)
     app["cfg"] = cfg
     app["runner"] = AgyQuizRunner(cfg)
     app["archiver"] = BridgeArchiver(cfg)
+    app.on_startup.append(_on_startup)
+    app.on_cleanup.append(_on_cleanup)
+
     app.router.add_get("/health", handle_health)
     app.router.add_get("/api/models", handle_models)
+    app.router.add_post("/api/warmup", handle_warmup)
     app.router.add_post("/api/solve", handle_solve)
+    app.router.add_get("/api/app/latest", handle_app_latest)
+    app.router.add_get("/api/app/download/{filename}", handle_app_download)
     return app
 
 
 def main() -> None:
     cfg = load_config()
     logger.info(
-        "Starting SnapQuiz server on %s:%d | default_model=%s | allowed=%s | bridge_group=%d (%s)",
+        "Starting SnapQuiz server on %s:%d | default_model=%s | models=%d | warm_max_turns=%d | bridge_group=%d (%s)",
         cfg.bind_host,
         cfg.bind_port,
         cfg.default_model,
-        ",".join(cfg.allowed_models),
+        len(cfg.allowed_models),
+        cfg.worker_max_turns,
         cfg.default_bridge_group_id,
         cfg.default_bridge_mode,
     )

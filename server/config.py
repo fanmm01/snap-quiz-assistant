@@ -7,14 +7,32 @@ from dataclasses import dataclass
 from typing import Dict, Tuple
 
 
-MODEL_LABELS: Dict[str, str] = {
-    "gemini-4-neon-medium": "Gemini 4 Neon (Medium / Neon中)",
-    "gemini-4-neon-low": "Gemini 4 Neon (Low / Neon低)",
-    "gemini-4-neon-high": "Gemini 4 Neon (High / Neon高)",
-    "gemini-4-neon-xhigh": "Gemini 4 Neon (XHigh / Neon极高)",
-    "gemini-4-hydrogen-medium": "Gemini 4 Hydrogen (Medium)",
-    "gemini-4-hydrogen-high": "Gemini 4 Hydrogen (High)",
+MODEL_META: Dict[str, Tuple[str, str]] = {
+    "gemini-4-neon-low": ("Gemini 4 Neon (Low / 极速)", "Neon低"),
+    "gemini-4-neon-medium": ("Gemini 4 Neon (Medium / 推荐默认)", "Neon中"),
+    "gemini-4-neon-high": ("Gemini 4 Neon (High / 深度)", "Neon高"),
+    "gemini-4-neon-xhigh": ("Gemini 4 Neon (XHigh / 难题)", "Neon极高"),
+    "gemini-4-hydrogen-low": ("Gemini 4 Hydrogen (Low)", "H2低"),
+    "gemini-4-hydrogen-medium": ("Gemini 4 Hydrogen (Medium)", "H2中"),
+    "gemini-4-hydrogen-high": ("Gemini 4 Hydrogen (High)", "H2高"),
+    "gemini-4-carbon-medium": ("Gemini 4 Carbon (Medium)", "Carbon中"),
+    "gemini-4-carbon-high": ("Gemini 4 Carbon (High)", "Carbon高"),
+    "claude-sonnet-5-5-medium": ("Claude Sonnet 5.5 (Medium)", "Sonnet中"),
+    "claude-sonnet-5-5-high": ("Claude Sonnet 5.5 (High)", "Sonnet高"),
+    "claude-opus-5-5-medium": ("Claude Opus 5.5 (Medium)", "Opus中"),
 }
+
+DEFAULT_ALLOWED_MODELS_CSV = (
+    "gemini-4-neon-low,"
+    "gemini-4-neon-medium,"
+    "gemini-4-neon-high,"
+    "gemini-4-neon-xhigh,"
+    "gemini-4-hydrogen-medium,"
+    "gemini-4-hydrogen-high,"
+    "gemini-4-carbon-medium,"
+    "claude-sonnet-5-5-medium,"
+    "claude-opus-5-5-medium"
+)
 
 
 def _parse_allowed_models(raw: str, default_model: str) -> Tuple[str, ...]:
@@ -27,6 +45,8 @@ def _parse_allowed_models(raw: str, default_model: str) -> Tuple[str, ...]:
         if item not in seen:
             seen.add(item)
             ordered.append(item)
+    if default_model not in seen:
+        ordered.insert(0, default_model)
     return tuple(ordered)
 
 
@@ -44,20 +64,28 @@ class ServerConfig:
     max_concurrency: int
     timeout_sec: int
     max_image_bytes: int
+    worker_max_turns: int
+    worker_idle_sec: int
     logai_base_url: str
     logai_bridge_token: str
     default_bridge_group_id: int
     default_bridge_mode: str
     records_dir: str
+    updates_dir: str
 
     def model_label(self, model_id: str) -> str:
-        return MODEL_LABELS.get(model_id, model_id)
+        meta = MODEL_META.get(model_id)
+        return meta[0] if meta else model_id
+
+    def model_short_label(self, model_id: str) -> str:
+        meta = MODEL_META.get(model_id)
+        return meta[1] if meta else model_id[:10]
 
 
 def load_config() -> ServerConfig:
     default_model = os.getenv("SNAPQUIZ_DEFAULT_MODEL", "gemini-4-neon-medium").strip() or "gemini-4-neon-medium"
     allowed_models = _parse_allowed_models(
-        os.getenv("SNAPQUIZ_ALLOWED_MODELS", default_model),
+        os.getenv("SNAPQUIZ_ALLOWED_MODELS", DEFAULT_ALLOWED_MODELS_CSV),
         default_model,
     )
     bridge_mode = os.getenv("SNAPQUIZ_BRIDGE_MODE", "append").strip().lower()
@@ -77,9 +105,12 @@ def load_config() -> ServerConfig:
         max_concurrency=max(1, int(os.getenv("SNAPQUIZ_MAX_CONCURRENCY", "2"))),
         timeout_sec=max(30, int(os.getenv("SNAPQUIZ_TIMEOUT_SEC", "120"))),
         max_image_bytes=max(512 * 1024, int(os.getenv("SNAPQUIZ_MAX_IMAGE_BYTES", str(8 * 1024 * 1024)))),
+        worker_max_turns=max(1, int(os.getenv("SNAPQUIZ_WORKER_MAX_TURNS", "6"))),
+        worker_idle_sec=max(60, int(os.getenv("SNAPQUIZ_WORKER_IDLE_SEC", "900"))),
         logai_base_url=os.getenv("SNAPQUIZ_LOGAI_BASE", "http://127.0.0.1:8000").strip().rstrip("/"),
         logai_bridge_token=os.getenv("SNAPQUIZ_LOGAI_BRIDGE_TOKEN", "").strip(),
         default_bridge_group_id=int(os.getenv("SNAPQUIZ_BRIDGE_GROUP_ID", "0")),
         default_bridge_mode=bridge_mode,
         records_dir=os.getenv("SNAPQUIZ_RECORDS_DIR", "/opt/snap-quiz-server/records").strip(),
+        updates_dir=os.getenv("SNAPQUIZ_UPDATES_DIR", "/opt/snap-quiz-server/updates").strip(),
     )

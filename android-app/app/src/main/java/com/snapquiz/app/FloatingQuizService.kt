@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -21,6 +22,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -51,9 +53,13 @@ class FloatingQuizService : Service() {
 
     // UI views
     private lateinit var bubbleContainer: View
+    private lateinit var tvBubbleLabel: TextView
     private lateinit var cardContainer: View
     private lateinit var headerBar: View
     private lateinit var tvFloatModel: TextView
+    private lateinit var paneModelPicker: View
+    private lateinit var modelChipRow: LinearLayout
+
     private lateinit var paneIdle: View
     private lateinit var paneAnalyzing: View
     private lateinit var paneResult: View
@@ -77,6 +83,8 @@ class FloatingQuizService : Service() {
     private var isCollapsed = false
     private var needsReauth = false
     private val streamBuffer = StringBuilder()
+
+    private enum class BubbleMode { IDLE, BUSY, ANSWER_GREEN }
 
     override fun onCreate() {
         super.onCreate()
@@ -128,7 +136,11 @@ class FloatingQuizService : Service() {
 
         needsReauth = false
         ensureOverlayAttached()
+        refreshModelBadgeAndChips()
         showIdle()
+
+        // Silently pre-spawn warm agy worker for currently selected model
+        triggerBackgroundWarmup(prefs.modelId)
         return START_NOT_STICKY
     }
 
@@ -181,9 +193,13 @@ class FloatingQuizService : Service() {
         rootView = view
 
         bubbleContainer = view.findViewById(R.id.bubbleContainer)
+        tvBubbleLabel = view.findViewById(R.id.tvBubbleLabel)
         cardContainer = view.findViewById(R.id.cardContainer)
         headerBar = view.findViewById(R.id.headerBar)
         tvFloatModel = view.findViewById(R.id.tvFloatModel)
+        paneModelPicker = view.findViewById(R.id.paneModelPicker)
+        modelChipRow = view.findViewById(R.id.modelChipRow)
+
         paneIdle = view.findViewById(R.id.paneIdle)
         paneAnalyzing = view.findViewById(R.id.paneAnalyzing)
         paneResult = view.findViewById(R.id.paneResult)
@@ -204,7 +220,16 @@ class FloatingQuizService : Service() {
         tvErrorMsg = view.findViewById(R.id.tvErrorMsg)
         btnErrorRetry = view.findViewById(R.id.btnErrorRetry)
 
-        tvFloatModel.text = shortModelBadge(prefs.modelId)
+        // Model pill click toggles inline model picker bar
+        tvFloatModel.setOnClickListener {
+            val showing = paneModelPicker.visibility == View.VISIBLE
+            if (showing) {
+                paneModelPicker.visibility = View.GONE
+            } else {
+                refreshModelBadgeAndChips()
+                paneModelPicker.visibility = View.VISIBLE
+            }
+        }
 
         // Button handlers
         view.findViewById<View>(R.id.btnCollapse).setOnClickListener { setCollapsed(true) }
@@ -260,6 +285,59 @@ class FloatingQuizService : Service() {
         windowManager.addView(view, params)
     }
 
+    private fun refreshModelBadgeAndChips() {
+        val currentId = prefs.modelId
+        val shortLabel = prefs.shortLabelFor(currentId)
+        tvFloatModel.text = "$shortLabel ▾"
+
+        modelChipRow.removeAllViews()
+        val dm = resources.displayMetrics
+        val padH = (10 * dm.density).toInt()
+        val padV = (5 * dm.density).toInt()
+        val gap = (6 * dm.density).toInt()
+
+        for (opt in prefs.getModels()) {
+            val isSelected = opt.id == currentId
+            val chip = TextView(this).apply {
+                text = opt.shortLabel
+                setTextColor(if (isSelected) 0xFFFFFFFF.toInt() else 0xFFCBD5E1.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(padH, padV, padH, padV)
+                setBackgroundResource(
+                    if (isSelected) R.drawable.bg_pill_model_active else R.drawable.bg_pill_model_item
+                )
+                setOnClickListener {
+                    if (prefs.modelId != opt.id) {
+                        prefs.modelId = opt.id
+                        refreshModelBadgeAndChips()
+                        triggerBackgroundWarmup(opt.id)
+                        Toast.makeText(
+                            this@FloatingQuizService,
+                            "已切换模型：${opt.shortLabel}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    paneModelPicker.visibility = View.GONE
+                }
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = gap
+            }
+            modelChipRow.addView(chip, lp)
+        }
+    }
+
+    private fun triggerBackgroundWarmup(modelId: String) {
+        val url = prefs.serverUrl
+        val token = prefs.apiToken
+        serviceScope.launch {
+            apiClient.warmupModel(url, token, modelId)
+        }
+    }
+
     private fun attachDragHandler(target: View, onClick: (() -> Unit)?) {
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
         var startX = 0
@@ -313,6 +391,9 @@ class FloatingQuizService : Service() {
 
     private fun setCollapsed(collapsed: Boolean) {
         isCollapsed = collapsed
+        if (collapsed) {
+            paneModelPicker.visibility = View.GONE
+        }
         bubbleContainer.visibility = if (collapsed) View.VISIBLE else View.GONE
         cardContainer.visibility = if (collapsed) View.GONE else View.VISIBLE
 
@@ -329,6 +410,33 @@ class FloatingQuizService : Service() {
         }
     }
 
+    private fun updateBubble(mode: BubbleMode, text: String) {
+        when (mode) {
+            BubbleMode.IDLE -> {
+                bubbleContainer.setBackgroundResource(R.drawable.bg_bubble)
+                tvBubbleLabel.text = text
+                tvBubbleLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            }
+            BubbleMode.BUSY -> {
+                bubbleContainer.setBackgroundResource(R.drawable.bg_bubble_busy)
+                tvBubbleLabel.text = text
+                tvBubbleLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            }
+            BubbleMode.ANSWER_GREEN -> {
+                bubbleContainer.setBackgroundResource(R.drawable.bg_bubble_done)
+                tvBubbleLabel.text = text
+                val len = text.length
+                val sp = when {
+                    len <= 1 -> 20f
+                    len == 2 -> 16.5f
+                    len == 3 -> 13.5f
+                    else -> 11f
+                }
+                tvBubbleLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+            }
+        }
+    }
+
     private fun triggerCaptureAndSolve() {
         if (!captureManager.isActive) {
             needsReauth = true
@@ -336,15 +444,16 @@ class FloatingQuizService : Service() {
             return
         }
 
-        // Cancel any in-flight request cleanly
         solveJob?.cancel()
         apiClient.cancelCurrent()
         streamBuffer.setLength(0)
+        paneModelPicker.visibility = View.GONE
 
         val root = rootView ?: return
         setCollapsed(false)
+        updateBubble(BubbleMode.BUSY, "…")
 
-        // Step 1: Begin clean frame window & hide overlay so it does not appear in screenshot
+        // Step 1: Begin clean frame window & hide overlay
         captureManager.beginCleanCaptureWindow()
         root.visibility = View.INVISIBLE
 
@@ -419,6 +528,7 @@ class FloatingQuizService : Service() {
     }
 
     private fun showIdle() {
+        updateBubble(BubbleMode.IDLE, "题")
         paneIdle.visibility = View.VISIBLE
         paneAnalyzing.visibility = View.GONE
         paneResult.visibility = View.GONE
@@ -427,6 +537,7 @@ class FloatingQuizService : Service() {
 
     private fun showAnalyzing(initialStatus: String) {
         streamBuffer.setLength(0)
+        updateBubble(BubbleMode.BUSY, "…")
         tvStageStatus.text = initialStatus
         tvStreamPreview.text = ""
         svStreamPreview.visibility = View.GONE
@@ -437,10 +548,19 @@ class FloatingQuizService : Service() {
     }
 
     private fun showResult(res: SolveResult) {
-        tvFloatModel.text = shortModelBadge(res.model)
-        tvDuration.text = String.format(Locale.US, "%.1fs", res.durationSeconds)
+        tvFloatModel.text = "${prefs.shortLabelFor(res.model)} ▾"
+        val warmTag = if (res.warmHit) "⚡" else ""
+        tvDuration.text = String.format(Locale.US, "%s%.1fs", warmTag, res.durationSeconds)
         tvAnswer.text = res.answer.ifBlank { "（详见解析）" }
         tvExplanation.text = res.explanation.ifBlank { res.rawText }
+
+        // Update collapsed bubble to GREEN with the extracted answer option itself!
+        val bubbleAns = extractBubbleAnswer(res.answer)
+        if (bubbleAns == null) {
+            updateBubble(BubbleMode.IDLE, "?")
+        } else {
+            updateBubble(BubbleMode.ANSWER_GREEN, bubbleAns)
+        }
 
         if (res.question.isNotBlank()) {
             tvQuestionText.text = res.question
@@ -470,21 +590,13 @@ class FloatingQuizService : Service() {
     }
 
     private fun showError(msg: String, reauth: Boolean) {
+        updateBubble(BubbleMode.IDLE, "!")
         tvErrorMsg.text = msg
         btnErrorRetry.text = if (reauth) "重新授权截屏" else "重试截屏答题"
         paneIdle.visibility = View.GONE
         paneAnalyzing.visibility = View.GONE
         paneResult.visibility = View.GONE
         paneError.visibility = View.VISIBLE
-    }
-
-    private fun shortModelBadge(model: String): String {
-        return when {
-            model.contains("neon-medium", ignoreCase = true) -> "Neon中"
-            model.contains("neon-low", ignoreCase = true) -> "Neon低"
-            model.contains("neon-high", ignoreCase = true) -> "Neon高"
-            else -> model.take(12)
-        }
     }
 
     override fun onDestroy() {
@@ -517,5 +629,54 @@ class FloatingQuizService : Service() {
 
         @Volatile
         var isRunning: Boolean = false
+
+        private val PREFIX_STRIP_RE = Regex("^(?:答案|正确答案|最终答案|选|选择|选项)\\s*[:：为是]?\\s*")
+        private val MULTI_CHOICE_RE = Regex("^([A-H])(?:\\s*[,，、/\\s]+([A-H])){1,5}(?:\\b|[.。、\\s]|$)")
+        private val COMPACT_CHOICE_RE = Regex("^([A-H]{1,6})(?:\\s*$|\\s*[.。、:：)）\\s])")
+
+        /**
+         * Extracts a concise answer option for the collapsed green floating bubble.
+         * Returns null when no valid question was recognized.
+         */
+        fun extractBubbleAnswer(rawAnswer: String): String? {
+            val trimmed = rawAnswer.trim()
+            if (trimmed.isEmpty() || trimmed.contains("未识别到有效题目") || trimmed.contains("无法辨认")) {
+                return null
+            }
+            val firstLine = trimmed.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() }
+                ?: return null
+
+            val cleaned = PREFIX_STRIP_RE.replace(firstLine, "").trim()
+
+            // True / False questions
+            when {
+                cleaned.startsWith("正确") || cleaned == "对" || cleaned == "√" ||
+                    cleaned.equals("true", ignoreCase = true) || cleaned == "T" -> return "对"
+                cleaned.startsWith("错误") || cleaned == "错" || cleaned == "×" ||
+                    cleaned.equals("false", ignoreCase = true) || cleaned == "F" -> return "错"
+            }
+
+            // Multiple-choice separated by commas/spaces: e.g. "A、C、D" -> "ACD"
+            MULTI_CHOICE_RE.find(cleaned)?.let { m ->
+                val letters = m.value.filter { it in 'A'..'H' }
+                if (letters.isNotEmpty()) return letters
+            }
+
+            // Single or compact choice: e.g. "C. -1" -> "C", "ACD" -> "ACD", "B" -> "B"
+            COMPACT_CHOICE_RE.find(cleaned)?.let { m ->
+                val letters = m.groupValues[1]
+                if (letters.isNotEmpty()) return letters
+            }
+
+            // Short numeric/fill-in answer
+            val compact = cleaned.replace(" ", "")
+            return if (compact.length <= 5) {
+                compact
+            } else {
+                compact.take(4) + "…"
+            }
+        }
     }
 }

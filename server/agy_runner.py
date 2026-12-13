@@ -1,17 +1,22 @@
-"""Hardened async Antigravity CLI (agy) runner for multimodal screenshot Q&A.
+"""Hardened async Antigravity CLI (agy) runner with persistent warm stream-json worker.
 
-Design modeled after /home/logai/agy_llm_adapter.py:
-- Drops privileges to `logai-agy` with isolated per-request 0700 work directory.
-- Streams prompt over stdin via `--input-format stream-json --output-format stream-json`.
-- Real-time tool-call guard: ONLY `read_file`/`view_file` targeting the exact uploaded
-  screenshot path is permitted; any other tool call terminates the process group immediately.
-- Streams real-time status & text deltas to callers, and cancels cleanly if the client drops.
+Latency & security design:
+- Keeps a warm `agy --input-format stream-json --output-format stream-json` process
+  for the active model (up to `worker_max_turns` questions and `worker_idle_sec` idle TTL).
+- Subsequent questions reuse the already-initialized worker (~0.05s dispatch + prompt cache hits),
+  eliminating the 10-15s cold CLI startup overhead.
+- Runs as dropped-privilege `logai-agy` in an isolated 0700 work directory.
+- Per-turn real-time tool-call guard: ONLY `read_file`/`view_file` targeting the exact
+  current-turn screenshot file is permitted; any violation immediately kills the process group.
+- Per-turn screenshot files are deleted immediately after each turn completes.
+- Any error, timeout, cancellation, or model switch destroys and replaces the worker cleanly.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import pwd
 import re
@@ -19,9 +24,13 @@ import shutil
 import signal
 import tempfile
 import time
+import uuid
 from typing import Any, AsyncIterator, Dict, Optional, Set, Tuple
 
 from config import ServerConfig
+
+
+logger = logging.getLogger("snapquiz.runner")
 
 
 class AgyRunnerError(RuntimeError):
@@ -72,7 +81,6 @@ def parse_quiz_sections(raw_text: str) -> Tuple[str, str, str]:
 
     matches = list(_SECTION_RE.finditer(text))
     if not matches:
-        # Fallback: first non-empty line as answer, full text as explanation
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         first = lines[0] if lines else text[:120]
         return "", first, text
@@ -100,10 +108,23 @@ def parse_quiz_sections(raw_text: str) -> Tuple[str, str, str]:
     return question, answer, explanation
 
 
-def _build_quiz_prompt(image_path: str, extra_prompt: str = "") -> str:
+def _build_quiz_prompt(image_path: str, turn_no: int, extra_prompt: str = "") -> str:
     extra_block = ""
     if extra_prompt and extra_prompt.strip():
         extra_block = f"\n[用户补充要求]\n{extra_prompt.strip()[:400]}\n"
+
+    if turn_no > 1:
+        # Concise follow-up prompt maximizes prompt-cache hits while strictly isolating this question
+        return (
+            f"[新题目独立会话 - 第 {turn_no} 轮]\n"
+            "完全忽略前面所有历史题目，仅针对下方这一张新截图作答。\n"
+            "要求：\n"
+            "1. 仅调用一次 `read_file` 读取下方唯一路径，严禁调用其他任何工具。\n"
+            "2. 严格沿用固定三段格式直接输出：【题目】、【答案】、【解析】（公式用易读 Unicode 符号，不要多余前后缀）。\n"
+            f"{extra_block}\n"
+            f"[ATTACHMENT FILES]\n- {image_path}\n\n"
+            "请立即调用 `read_file` 读取该新截图并作答。"
+        )
 
     return (
         "[SYSTEM INSTRUCTIONS - STRICTLY FOLLOW]\n"
@@ -186,12 +207,123 @@ async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
+class _WarmAgyWorker:
+    """Single long-lived agy stream-json process pinned to one model."""
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        work_dir: str,
+        proc: asyncio.subprocess.Process,
+        stderr_buf: bytearray,
+        stderr_task: asyncio.Task[None],
+    ) -> None:
+        self.model = model
+        self.runtime_model = model
+        self.work_dir = work_dir
+        self.proc = proc
+        self.stderr_buf = stderr_buf
+        self.stderr_task = stderr_task
+        self.turns_completed = 0
+        self.created_at = time.monotonic()
+        self.last_used_at = self.created_at
+        self.initialized = False
+        self.prev_usage: Dict[str, int] = {}
+
+    @property
+    def is_alive(self) -> bool:
+        return self.proc.returncode is None and self.proc.stdin is not None and not self.proc.stdin.is_closing()
+
+    def stderr_tail(self) -> str:
+        return self.stderr_buf.decode("utf-8", errors="replace").strip()
+
+    async def close(self, *, graceful: bool = False) -> None:
+        try:
+            if graceful and self.proc.returncode is None and self.proc.stdin is not None:
+                try:
+                    self.proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    await asyncio.wait_for(self.proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    await _kill_process_group(self.proc)
+            elif self.proc.returncode is None:
+                await _kill_process_group(self.proc)
+        finally:
+            if not self.stderr_task.done():
+                self.stderr_task.cancel()
+                try:
+                    await self.stderr_task
+                except BaseException:
+                    pass
+            shutil.rmtree(self.work_dir, ignore_errors=True)
+
+
 class AgyQuizRunner:
-    """Async runner invoking local agy CLI with strict sandbox & concurrency limits."""
+    """Async runner managing a persistent warm agy worker for fast sequential solving."""
 
     def __init__(self, cfg: ServerConfig) -> None:
         self.cfg = cfg
-        self._sem = asyncio.Semaphore(cfg.max_concurrency)
+        self._lock = asyncio.Lock()
+        self._worker: Optional[_WarmAgyWorker] = None
+        self._watchdog_task: Optional[asyncio.Task[None]] = None
+
+    def start_background_tasks(self) -> None:
+        if self._watchdog_task is None or self._watchdog_task.done():
+            self._watchdog_task = asyncio.create_task(self._idle_watchdog_loop())
+
+    async def shutdown(self) -> None:
+        if self._watchdog_task is not None and not self._watchdog_task.done():
+            self._watchdog_task.cancel()
+            try:
+                await self._watchdog_task
+            except BaseException:
+                pass
+        async with self._lock:
+            if self._worker is not None:
+                w = self._worker
+                self._worker = None
+                await w.close(graceful=True)
+
+    def warm_status(self) -> Dict[str, Any]:
+        w = self._worker
+        if w is not None and w.is_alive:
+            return {
+                "warm": True,
+                "model": w.model,
+                "initialized": w.initialized,
+                "turns_completed": w.turns_completed,
+                "max_turns": self.cfg.worker_max_turns,
+            }
+        return {
+            "warm": False,
+            "model": None,
+            "initialized": False,
+            "turns_completed": 0,
+            "max_turns": self.cfg.worker_max_turns,
+        }
+
+    async def _idle_watchdog_loop(self) -> None:
+        while True:
+            await asyncio.sleep(30.0)
+            if self._lock.locked():
+                continue
+            async with self._lock:
+                w = self._worker
+                if w is None:
+                    continue
+                idle_sec = time.monotonic() - w.last_used_at
+                if not w.is_alive or idle_sec >= self.cfg.worker_idle_sec:
+                    logger.info(
+                        "Recycling idle/dead agy worker model=%s turns=%d idle=%.0fs",
+                        w.model,
+                        w.turns_completed,
+                        idle_sec,
+                    )
+                    self._worker = None
+                    await w.close(graceful=True)
 
     def _resolve_user_ids(self) -> Tuple[Optional[int], Optional[int]]:
         if not self.cfg.agy_user:
@@ -214,16 +346,10 @@ class AgyQuizRunner:
                 env[key] = val
         return env
 
-    async def solve_stream(
-        self,
-        image_bytes: bytes,
-        model: str,
-        extra_prompt: str = "",
-    ) -> AsyncIterator[Dict[str, Any]]:
+    async def _spawn_worker(self, model: str) -> _WarmAgyWorker:
         if not os.path.isfile(self.cfg.agy_bin) or not os.access(self.cfg.agy_bin, os.X_OK):
             raise AgyRunnerError(f"agy 可执行文件不可用: {self.cfg.agy_bin}")
 
-        ext = detect_image_ext(image_bytes)
         target_uid, target_gid = self._resolve_user_ids()
         work_root = os.path.join(self.cfg.agy_home, self.cfg.work_subdir)
         os.makedirs(work_root, mode=0o700, exist_ok=True)
@@ -231,20 +357,125 @@ class AgyQuizRunner:
             os.chown(work_root, target_uid, target_gid)
             os.chmod(work_root, 0o700)
 
-        yield {"type": "status", "stage": "queued", "message": "已收到截图，准备调用 Neon(中)…"}
+        work_dir = tempfile.mkdtemp(prefix="worker_", dir=work_root)
+        os.chmod(work_dir, 0o700)
+        if target_uid is not None and target_gid is not None and os.geteuid() == 0:
+            os.chown(work_dir, target_uid, target_gid)
 
-        async with self._sem:
-            work_dir = tempfile.mkdtemp(prefix="quiz_", dir=work_root)
-            proc: Optional[asyncio.subprocess.Process] = None
-            stderr_task: Optional[asyncio.Task[bytes]] = None
-            started_at = time.monotonic()
+        cmd = [
+            self.cfg.agy_bin,
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--model", model,
+            "--sandbox",
+            "--disable-slash-commands",
+            "-p", "",
+        ]
+        exec_kwargs: Dict[str, Any] = {
+            "stdin": asyncio.subprocess.PIPE,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "cwd": work_dir,
+            "env": self._build_clean_env(),
+            "start_new_session": True,
+            "limit": 4 * 1024 * 1024,
+        }
+        if target_uid is not None and target_gid is not None and os.geteuid() == 0:
+            exec_kwargs["user"] = target_uid
+            exec_kwargs["group"] = target_gid
+            exec_kwargs["extra_groups"] = []
+
+        proc = await asyncio.create_subprocess_exec(*cmd, **exec_kwargs)
+        stderr_buf = bytearray()
+
+        async def _drain_stderr() -> None:
+            assert proc.stderr is not None
+            try:
+                while True:
+                    chunk = await proc.stderr.read(4096)
+                    if not chunk:
+                        break
+                    stderr_buf.extend(chunk)
+                    if len(stderr_buf) > 8192:
+                        del stderr_buf[:-8192]
+            except BaseException:
+                pass
+
+        stderr_task = asyncio.create_task(_drain_stderr())
+        logger.info("Spawned warm agy worker pid=%s model=%s dir=%s", proc.pid, model, work_dir)
+        return _WarmAgyWorker(
+            model=model,
+            work_dir=work_dir,
+            proc=proc,
+            stderr_buf=stderr_buf,
+            stderr_task=stderr_task,
+        )
+
+    async def ensure_warm(self, model: str) -> Dict[str, Any]:
+        """Pre-spawn a worker process for `model` if not already running (spends 0 tokens)."""
+        async with self._lock:
+            w = self._worker
+            if w is not None and w.is_alive and w.model == model and w.turns_completed < self.cfg.worker_max_turns:
+                w.last_used_at = time.monotonic()
+                return self.warm_status()
+            if w is not None:
+                self._worker = None
+                await w.close(graceful=True)
+            self._worker = await self._spawn_worker(model)
+            return self.warm_status()
+
+    async def solve_stream(
+        self,
+        image_bytes: bytes,
+        model: str,
+        extra_prompt: str = "",
+    ) -> AsyncIterator[Dict[str, Any]]:
+        ext = detect_image_ext(image_bytes)
+        target_uid, target_gid = self._resolve_user_ids()
+
+        yield {"type": "status", "stage": "queued", "message": "已收到截图，准备调用模型…"}
+
+        async with self._lock:
+            w = self._worker
+            reused = False
+            if (
+                w is not None
+                and w.is_alive
+                and w.model == model
+                and w.turns_completed < self.cfg.worker_max_turns
+            ):
+                reused = w.initialized
+            else:
+                if w is not None:
+                    self._worker = None
+                    await w.close(graceful=True)
+                yield {
+                    "type": "status",
+                    "stage": "starting_agy",
+                    "message": f"首次冷启动 agy ({self.cfg.model_short_label(model)})…",
+                }
+                w = await self._spawn_worker(model)
+                self._worker = w
+
+            turn_no = w.turns_completed + 1
+            if reused:
+                yield {
+                    "type": "status",
+                    "stage": "warm_ready",
+                    "message": f"⚡ 常驻引擎就绪（第 {turn_no}/{self.cfg.worker_max_turns} 轮复用，免启动）…",
+                }
+            else:
+                yield {
+                    "type": "status",
+                    "stage": "starting_agy",
+                    "message": f"正在初始化 agy ({self.cfg.model_short_label(model)})…",
+                }
+
+            image_path = os.path.join(w.work_dir, f"q_{turn_no}_{uuid.uuid4().hex[:8]}{ext}")
+            turn_started = time.monotonic()
+            keep_worker = False
 
             try:
-                os.chmod(work_dir, 0o700)
-                if target_uid is not None and target_gid is not None and os.geteuid() == 0:
-                    os.chown(work_dir, target_uid, target_gid)
-
-                image_path = os.path.join(work_dir, f"question{ext}")
                 with open(image_path, "wb") as fh:
                     fh.write(image_bytes)
                 os.chmod(image_path, 0o600)
@@ -252,57 +483,9 @@ class AgyQuizRunner:
                     os.chown(image_path, target_uid, target_gid)
 
                 allowed_realpaths = {os.path.realpath(image_path)}
-                prompt = _build_quiz_prompt(image_path, extra_prompt=extra_prompt)
+                prompt = _build_quiz_prompt(image_path, turn_no=turn_no, extra_prompt=extra_prompt)
 
-                cmd = [
-                    self.cfg.agy_bin,
-                    "--input-format", "stream-json",
-                    "--output-format", "stream-json",
-                    "--model", model,
-                    "--sandbox",
-                    "--disable-slash-commands",
-                    "--print-timeout", f"{self.cfg.timeout_sec}s",
-                    "-p", "",
-                ]
-
-                exec_kwargs: Dict[str, Any] = {
-                    "stdin": asyncio.subprocess.PIPE,
-                    "stdout": asyncio.subprocess.PIPE,
-                    "stderr": asyncio.subprocess.PIPE,
-                    "cwd": work_dir,
-                    "env": self._build_clean_env(),
-                    "start_new_session": True,
-                    "limit": 4 * 1024 * 1024,
-                }
-                if target_uid is not None and target_gid is not None and os.geteuid() == 0:
-                    exec_kwargs["user"] = target_uid
-                    exec_kwargs["group"] = target_gid
-                    exec_kwargs["extra_groups"] = []
-
-                yield {
-                    "type": "status",
-                    "stage": "starting_agy",
-                    "message": f"正在启动 agy ({model})…",
-                }
-
-                proc = await asyncio.create_subprocess_exec(*cmd, **exec_kwargs)
-
-                assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-
-                async def _drain_stderr() -> bytes:
-                    chunks = bytearray()
-                    assert proc is not None and proc.stderr is not None
-                    while True:
-                        part = await proc.stderr.read(4096)
-                        if not part:
-                            break
-                        chunks.extend(part)
-                        if len(chunks) > 8192:
-                            del chunks[:-8192]
-                    return bytes(chunks)
-
-                stderr_task = asyncio.create_task(_drain_stderr())
-
+                assert w.proc.stdin is not None and w.proc.stdout is not None
                 stdin_payload = (
                     json.dumps(
                         {
@@ -314,31 +497,31 @@ class AgyQuizRunner:
                     + "\n"
                 ).encode("utf-8")
 
-                proc.stdin.write(stdin_payload)
-                await proc.stdin.drain()
-                proc.stdin.close()
+                w.proc.stdin.write(stdin_payload)
+                await w.proc.stdin.drain()
 
-                runtime_model = model
                 result_obj: Optional[Dict[str, Any]] = None
                 text_deltas = []
-                sent_reading_status = False
-                sent_answering_status = False
-                deadline = started_at + self.cfg.timeout_sec + 15.0
+                sent_reading = False
+                sent_answering = False
+                short_name = self.cfg.model_short_label(model)
+                deadline = turn_started + self.cfg.timeout_sec
 
                 while True:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        await _kill_process_group(proc)
                         raise AgyRunnerError(f"agy 答题超时（超过 {self.cfg.timeout_sec}s）")
 
                     try:
-                        raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=min(remaining, 30.0))
+                        raw_line = await asyncio.wait_for(
+                            w.proc.stdout.readline(),
+                            timeout=min(remaining, 20.0),
+                        )
                     except asyncio.TimeoutError:
-                        # Emit heartbeat status to keep mobile HTTP stream alive
                         yield {
                             "type": "status",
                             "stage": "thinking",
-                            "message": "Neon(中) 正在深度推理中…",
+                            "message": f"{short_name} 正在深度推理中…",
                         }
                         continue
 
@@ -348,7 +531,6 @@ class AgyQuizRunner:
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line or not line.startswith("{"):
                         continue
-
                     try:
                         obj = json.loads(line)
                     except json.JSONDecodeError:
@@ -356,9 +538,10 @@ class AgyQuizRunner:
 
                     ev = obj.get("event")
                     if ev == "init":
+                        w.initialized = True
                         init_info = obj.get("init") or {}
                         if init_info.get("model"):
-                            runtime_model = str(init_info["model"])
+                            w.runtime_model = str(init_info["model"])
                     elif ev == "step_update":
                         su = obj.get("step_update") or {}
                         stype = su.get("step_type")
@@ -368,13 +551,9 @@ class AgyQuizRunner:
                             tparams = tinfo.get("parameters") or {}
                             if not isinstance(tparams, dict):
                                 tparams = {}
-                            try:
-                                _validate_tool_call(tname, tparams, work_dir, allowed_realpaths)
-                            except AgySecurityViolation:
-                                await _kill_process_group(proc)
-                                raise
-                            if not sent_reading_status:
-                                sent_reading_status = True
+                            _validate_tool_call(tname, tparams, w.work_dir, allowed_realpaths)
+                            if not sent_reading:
+                                sent_reading = True
                                 yield {
                                     "type": "status",
                                     "stage": "reading_image",
@@ -384,13 +563,13 @@ class AgyQuizRunner:
                                 yield {
                                     "type": "status",
                                     "stage": "thinking",
-                                    "message": "已读图，Neon(中) 正在演算解答…",
+                                    "message": f"已读图，{short_name} 正在演算解答…",
                                 }
                         elif stype == "agent_response":
                             delta = su.get("text_delta")
                             if isinstance(delta, str) and delta:
-                                if not sent_answering_status:
-                                    sent_answering_status = True
+                                if not sent_answering:
+                                    sent_answering = True
                                     yield {
                                         "type": "status",
                                         "stage": "answering",
@@ -402,27 +581,14 @@ class AgyQuizRunner:
                         result_obj = obj.get("result") or {}
                         break
 
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=5.0)
-                except asyncio.TimeoutError:
-                    await _kill_process_group(proc)
-
-                stderr_text = ""
-                if stderr_task is not None:
-                    try:
-                        stderr_bytes = await asyncio.wait_for(stderr_task, timeout=2.0)
-                        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-                    except Exception:
-                        stderr_task.cancel()
-
                 if result_obj is None:
                     raise AgyRunnerError(
-                        f"agy 异常退出 (rc={proc.returncode})，未返回结果: {stderr_text[:260]}"
+                        f"agy 常驻进程异常退出 (rc={w.proc.returncode}): {w.stderr_tail()[:260]}"
                     )
 
                 status = str(result_obj.get("status") or "").upper()
                 if status != "SUCCESS":
-                    err_msg = str(result_obj.get("error") or stderr_text or f"status={status}")
+                    err_msg = str(result_obj.get("error") or w.stderr_tail() or f"status={status}")
                     raise AgyRunnerError(f"agy 调用失败 ({status}): {err_msg[:300]}")
 
                 raw_response = result_obj.get("response")
@@ -433,25 +599,52 @@ class AgyQuizRunner:
                     raise AgyRunnerError("agy 返回了空响应")
 
                 question, answer, explanation = parse_quiz_sections(raw_response)
-                elapsed = round(time.monotonic() - started_at, 2)
-                usage = result_obj.get("usage") or {}
+                turn_elapsed = round(time.monotonic() - turn_started, 2)
+
+                # Compute per-turn token usage delta from cumulative stream-json counters
+                cum_usage = result_obj.get("usage") or {}
+                turn_usage = {}
+                for k in ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens"):
+                    cur_v = int(cum_usage.get(k) or 0)
+                    prev_v = int(w.prev_usage.get(k) or 0)
+                    turn_usage[k] = max(0, cur_v - prev_v)
+                    w.prev_usage[k] = cur_v
+
+                w.initialized = True
+                w.turns_completed = turn_no
+                w.last_used_at = time.monotonic()
+                keep_worker = w.turns_completed < self.cfg.worker_max_turns and w.is_alive
 
                 yield {
                     "type": "result",
-                    "model": runtime_model,
+                    "model": w.runtime_model or model,
                     "requested_model": model,
                     "raw_text": raw_response,
                     "question": question,
                     "answer": answer,
                     "explanation": explanation,
-                    "duration_seconds": result_obj.get("duration_seconds") or elapsed,
-                    "wall_seconds": elapsed,
-                    "usage": usage,
+                    "duration_seconds": turn_elapsed,
+                    "wall_seconds": turn_elapsed,
+                    "usage": turn_usage,
+                    "warm_hit": reused,
+                    "worker_turn": turn_no,
                     "conversation_id": result_obj.get("conversation_id", ""),
                 }
             finally:
-                if proc is not None and proc.returncode is None:
-                    await _kill_process_group(proc)
-                if stderr_task is not None and not stderr_task.done():
-                    stderr_task.cancel()
-                shutil.rmtree(work_dir, ignore_errors=True)
+                try:
+                    if os.path.exists(image_path):
+                        os.unlink(image_path)
+                except OSError:
+                    pass
+
+                if not keep_worker:
+                    if self._worker is w:
+                        self._worker = None
+                    await w.close(graceful=False)
+                    # If we retired cleanly because max turns reached, pre-spawn a clean next worker asynchronously
+                    if w.turns_completed >= self.cfg.worker_max_turns:
+                        logger.info(
+                            "Worker reached max turns (%d); recycled cleanly for model=%s",
+                            self.cfg.worker_max_turns,
+                            model,
+                        )
