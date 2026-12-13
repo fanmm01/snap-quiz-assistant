@@ -33,7 +33,7 @@
                 android:background="@drawable/bg_badge_model"
                 android:paddingHorizontal="10dp"
                 android:paddingVertical="4dp"
-                android:text="v1.1.0"
+                android:text="v1.2.1"
                 android:textColor="#EFF6FF"
                 android:textSize="12sp"
                 android:textStyle="bold" />
@@ -43,7 +43,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="截屏上传至远端常驻 agy 引擎在线解答，悬浮窗快捷切模型，自动归档至 logai Bridge"
+            android:text="远端 agy / Codex 截屏答题，点击「测试连接 / 同步模型」获取可用模型，答题后自动归档至 logai Bridge"
             android:textColor="#94A3B8"
             android:textSize="13sp" />
 

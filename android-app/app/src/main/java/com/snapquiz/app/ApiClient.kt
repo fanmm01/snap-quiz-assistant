@@ -118,7 +118,7 @@ class ApiClient {
     }
 
     /**
-     * Fire-and-forget warmup request so the server pre-spawns the selected agy worker
+     * Fire-and-forget warmup request so the server pre-spawns the selected worker
      * while the user switches to their quiz app.
      */
     fun warmupModel(serverUrl: String, token: String, model: String) {

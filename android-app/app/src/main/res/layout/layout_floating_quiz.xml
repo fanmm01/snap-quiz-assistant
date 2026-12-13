@@ -95,20 +95,40 @@
         </LinearLayout>
 
         <!-- Inline Quick Model Picker (toggled by clicking tvFloatModel) -->
-        <HorizontalScrollView
+        <LinearLayout
             android:id="@+id/paneModelPicker"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="8dp"
-            android:scrollbars="none"
+            android:orientation="vertical"
             android:visibility="gone">
 
-            <LinearLayout
-                android:id="@+id/modelChipRow"
-                android:layout_width="wrap_content"
+            <HorizontalScrollView
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="horizontal" />
-        </HorizontalScrollView>
+                android:layout_marginBottom="8dp"
+                android:scrollbars="horizontal">
+
+                <LinearLayout
+                    android:id="@+id/modelChipRow"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal" />
+            </HorizontalScrollView>
+
+            <HorizontalScrollView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp"
+                android:scrollbars="horizontal">
+
+                <LinearLayout
+                    android:id="@+id/effortChipRow"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal" />
+            </HorizontalScrollView>
+
+        </LinearLayout>
 
         <!-- State 1: IDLE -->
         <LinearLayout

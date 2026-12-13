@@ -59,6 +59,7 @@ class FloatingQuizService : Service() {
     private lateinit var tvFloatModel: TextView
     private lateinit var paneModelPicker: View
     private lateinit var modelChipRow: LinearLayout
+    private lateinit var effortChipRow: LinearLayout
 
     private lateinit var paneIdle: View
     private lateinit var paneAnalyzing: View
@@ -139,7 +140,7 @@ class FloatingQuizService : Service() {
         refreshModelBadgeAndChips()
         showIdle()
 
-        // Silently pre-spawn warm agy worker for currently selected model
+        // Silently pre-spawn worker for currently selected model
         triggerBackgroundWarmup(prefs.modelId)
         return START_NOT_STICKY
     }
@@ -199,6 +200,7 @@ class FloatingQuizService : Service() {
         tvFloatModel = view.findViewById(R.id.tvFloatModel)
         paneModelPicker = view.findViewById(R.id.paneModelPicker)
         modelChipRow = view.findViewById(R.id.modelChipRow)
+        effortChipRow = view.findViewById(R.id.effortChipRow)
 
         paneIdle = view.findViewById(R.id.paneIdle)
         paneAnalyzing = view.findViewById(R.id.paneAnalyzing)
@@ -290,43 +292,61 @@ class FloatingQuizService : Service() {
         val shortLabel = prefs.shortLabelFor(currentId)
         tvFloatModel.text = "$shortLabel ▾"
 
-        modelChipRow.removeAllViews()
-        val dm = resources.displayMetrics
-        val padH = (10 * dm.density).toInt()
-        val padV = (5 * dm.density).toInt()
-        val gap = (6 * dm.density).toInt()
+        val groups = prefs.getModels().groupBy { it.family }
+        val selected = groups.entries.firstOrNull { (_, options) -> options.any { it.id == currentId } }
+        showModelGroup(groups, selected?.key ?: groups.keys.first())
+    }
 
-        for (opt in prefs.getModels()) {
-            val isSelected = opt.id == currentId
-            val chip = TextView(this).apply {
-                text = opt.shortLabel
-                setTextColor(if (isSelected) 0xFFFFFFFF.toInt() else 0xFFCBD5E1.toInt())
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setPadding(padH, padV, padH, padV)
-                setBackgroundResource(
-                    if (isSelected) R.drawable.bg_pill_model_active else R.drawable.bg_pill_model_item
-                )
-                setOnClickListener {
-                    if (prefs.modelId != opt.id) {
-                        prefs.modelId = opt.id
-                        refreshModelBadgeAndChips()
-                        triggerBackgroundWarmup(opt.id)
-                        Toast.makeText(
-                            this@FloatingQuizService,
-                            "已切换模型：${opt.shortLabel}",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                    paneModelPicker.visibility = View.GONE
+    private fun showModelGroup(groups: Map<String, List<ModelOption>>, family: String) {
+        modelChipRow.removeAllViews()
+        effortChipRow.removeAllViews()
+        for ((name, options) in groups) {
+            addChip(modelChipRow, name, name == family) {
+                if (options.size == 1 && options.first().effort == null) {
+                    selectModel(options.first())
+                } else {
+                    showModelGroup(groups, name)
                 }
             }
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = gap
+        }
+        for (opt in groups.getValue(family)) {
+            addChip(effortChipRow, opt.effort ?: opt.shortLabel, opt.id == prefs.modelId) {
+                selectModel(opt)
             }
-            modelChipRow.addView(chip, lp)
+        }
+        if (groups.getValue(family).none { it.id == prefs.modelId }) {
+            (effortChipRow.parent as View).scrollTo(0, 0)
+        }
+    }
+
+    private fun selectModel(opt: ModelOption) {
+        if (prefs.modelId != opt.id) {
+            prefs.modelId = opt.id
+            refreshModelBadgeAndChips()
+            triggerBackgroundWarmup(opt.id)
+            Toast.makeText(this, "已切换模型：${opt.shortLabel}", Toast.LENGTH_SHORT).show()
+        }
+        paneModelPicker.visibility = View.GONE
+    }
+
+    private fun addChip(row: LinearLayout, title: String, selected: Boolean, action: () -> Unit) {
+        val density = resources.displayMetrics.density
+        val chip = TextView(this).apply {
+            text = title
+            setTextColor(if (selected) 0xFFFFFFFF.toInt() else 0xFFCBD5E1.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            val h = (10 * density).toInt()
+            val v = (6 * density).toInt()
+            setPadding(h, v, h, v)
+            setBackgroundResource(if (selected) R.drawable.bg_pill_model_active else R.drawable.bg_pill_model_item)
+            setOnClickListener { action() }
+        }
+        row.addView(chip, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginEnd = (6 * density).toInt() })
+        if (selected) chip.post {
+            val scroll = row.parent as View
+            scroll.scrollTo((chip.left + chip.right - scroll.width) / 2, 0)
         }
     }
 

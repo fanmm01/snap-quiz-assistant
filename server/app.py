@@ -1,4 +1,4 @@
-"""SnapQuiz aiohttp HTTP + SSE server (warm agy pool, multi-model, logai Bridge, app updates)."""
+"""SnapQuiz aiohttp HTTP + SSE server (agy and Codex, multi-model, logai Bridge, app updates)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,8 @@ from typing import Any, Dict, Optional
 
 from aiohttp import web
 
-from agy_runner import AgyQuizRunner, AgyRunnerError, detect_image_ext
+from quiz_runner import QuizRunner
+from quiz_common import QuizError, detect_image_ext
 from bridge_archiver import BridgeArchiver
 from config import ServerConfig, load_config
 
@@ -49,7 +50,7 @@ def _format_sse(event: str, payload: Dict[str, Any]) -> bytes:
 
 async def handle_health(request: web.Request) -> web.Response:
     cfg: ServerConfig = request.app["cfg"]
-    runner: AgyQuizRunner = request.app["runner"]
+    runner: QuizRunner = request.app["runner"]
     return web.json_response(
         {
             "status": "ok",
@@ -57,6 +58,7 @@ async def handle_health(request: web.Request) -> web.Response:
             "default_model": cfg.default_model,
             "allowed_models": list(cfg.allowed_models),
             "worker": runner.warm_status(),
+            "workers": runner.workers(),
         }
     )
 
@@ -65,7 +67,7 @@ async def handle_models(request: web.Request) -> web.Response:
     cfg: ServerConfig = request.app["cfg"]
     if not _check_auth(request, cfg):
         return web.json_response({"status": "error", "error": "unauthorized"}, status=401)
-    runner: AgyQuizRunner = request.app["runner"]
+    runner: QuizRunner = request.app["runner"]
     return web.json_response(
         {
             "status": "ok",
@@ -81,6 +83,7 @@ async def handle_models(request: web.Request) -> web.Response:
             "default_bridge_group_id": cfg.default_bridge_group_id,
             "default_bridge_mode": cfg.default_bridge_mode,
             "worker": runner.warm_status(),
+            "workers": runner.workers(),
         }
     )
 
@@ -108,7 +111,7 @@ async def handle_warmup(request: web.Request) -> web.Response:
             status=400,
         )
 
-    runner: AgyQuizRunner = request.app["runner"]
+    runner: QuizRunner = request.app["runner"]
     try:
         st = await runner.ensure_warm(model)
         return web.json_response({"status": "ok", "worker": st})
@@ -247,7 +250,7 @@ async def _parse_solve_multipart(
 
     try:
         detect_image_ext(image_bytes)
-    except AgyRunnerError as exc:
+    except QuizError as exc:
         raise web.HTTPBadRequest(
             text=json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False),
             content_type="application/json",
@@ -269,7 +272,7 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
         return web.json_response({"status": "error", "error": "unauthorized"}, status=401)
 
     parsed = await _parse_solve_multipart(request, cfg)
-    runner: AgyQuizRunner = request.app["runner"]
+    runner: QuizRunner = request.app["runner"]
     archiver: BridgeArchiver = request.app["archiver"]
 
     logger.info(
@@ -292,7 +295,7 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
             ):
                 if ev["type"] == "result":
                     final_res = ev
-        except AgyRunnerError as exc:
+        except QuizError as exc:
             logger.warning("solve failed: %s", exc)
             return web.json_response({"status": "error", "error": str(exc)}, status=502)
         except Exception as exc:
@@ -408,8 +411,8 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
                 )
             )
     except (ConnectionResetError, asyncio.CancelledError):
-        logger.info("client disconnected during solve; cancelling agy turn")
-    except AgyRunnerError as exc:
+        logger.info("client disconnected during solve; cancelling model turn")
+    except QuizError as exc:
         logger.warning("solve stream failed: %s", exc)
         try:
             await resp.write(_format_sse("error", {"error": str(exc)}))
@@ -432,12 +435,12 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
 
 
 async def _on_startup(app: web.Application) -> None:
-    runner: AgyQuizRunner = app["runner"]
+    runner: QuizRunner = app["runner"]
     runner.start_background_tasks()
 
 
 async def _on_cleanup(app: web.Application) -> None:
-    runner: AgyQuizRunner = app["runner"]
+    runner: QuizRunner = app["runner"]
     await runner.shutdown()
 
 
@@ -446,7 +449,7 @@ def create_app(cfg: Optional[ServerConfig] = None) -> web.Application:
     os.makedirs(cfg.updates_dir, exist_ok=True)
     app = web.Application(client_max_size=cfg.max_image_bytes + 1024 * 1024)
     app["cfg"] = cfg
-    app["runner"] = AgyQuizRunner(cfg)
+    app["runner"] = QuizRunner(cfg)
     app["archiver"] = BridgeArchiver(cfg)
     app.on_startup.append(_on_startup)
     app.on_cleanup.append(_on_cleanup)

@@ -8,7 +8,28 @@ data class ModelOption(
     val id: String,
     val label: String,
     val shortLabel: String
-)
+) {
+    val effort: String?
+        get() = when {
+            id.startsWith("codex:") -> id.substringAfterLast(':', "")
+            id.startsWith("gemini-") || id.startsWith("claude-") -> id.substringAfterLast('-')
+            else -> null
+        }?.let { effortLabels[it] }
+
+    val family: String
+        get() = when {
+            effort == null -> shortLabel
+            id.startsWith("codex:") -> id.substringAfter(':').substringBefore(':').removePrefix("gpt-")
+            else -> label.substringBefore(" (").removePrefix("Gemini 4 ").removePrefix("Claude ")
+        }
+
+    companion object {
+        private val effortLabels = mapOf(
+            "minimal" to "极低", "low" to "低", "medium" to "中", "high" to "高",
+            "xhigh" to "极高", "max" to "最大", "ultra" to "超强", "persistent" to "持续"
+        )
+    }
+}
 
 class Prefs(context: Context) {
     private val sp = context.getSharedPreferences("snapquiz_prefs", Context.MODE_PRIVATE)
@@ -104,6 +125,7 @@ class Prefs(context: Context) {
 
         fun fallbackShortLabel(model: String): String {
             return when {
+                model.startsWith("codex:") -> "Codex"
                 model.contains("neon-xhigh", true) -> "Neon极高"
                 model.contains("neon-high", true) -> "Neon高"
                 model.contains("neon-medium", true) -> "Neon中"

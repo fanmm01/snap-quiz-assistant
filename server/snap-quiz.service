@@ -1,5 +1,5 @@
 [Unit]
-Description=SnapQuiz Android Screenshot Q&A Backend (agy + logai Bridge)
+Description=SnapQuiz Android Screenshot Q&A Backend (agy + Codex + logai Bridge)
 After=network.target mihomo.service logai.service
 
 [Service]

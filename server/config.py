@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+from urllib.parse import urlsplit
 from dataclasses import dataclass
 from typing import Dict, Tuple
 
@@ -15,11 +17,16 @@ MODEL_META: Dict[str, Tuple[str, str]] = {
     "gemini-4-hydrogen-low": ("Gemini 4 Hydrogen (Low)", "H2低"),
     "gemini-4-hydrogen-medium": ("Gemini 4 Hydrogen (Medium)", "H2中"),
     "gemini-4-hydrogen-high": ("Gemini 4 Hydrogen (High)", "H2高"),
+    "gemini-4-hydrogen-xhigh": ("Gemini 4 Hydrogen (XHigh)", "H2极高"),
+    "gemini-4-carbon-low": ("Gemini 4 Carbon (Low)", "Carbon低"),
     "gemini-4-carbon-medium": ("Gemini 4 Carbon (Medium)", "Carbon中"),
     "gemini-4-carbon-high": ("Gemini 4 Carbon (High)", "Carbon高"),
+    "claude-sonnet-5-5-low": ("Claude Sonnet 5.5 (Low)", "Sonnet低"),
     "claude-sonnet-5-5-medium": ("Claude Sonnet 5.5 (Medium)", "Sonnet中"),
     "claude-sonnet-5-5-high": ("Claude Sonnet 5.5 (High)", "Sonnet高"),
+    "claude-opus-5-5-low": ("Claude Opus 5.5 (Low)", "Opus低"),
     "claude-opus-5-5-medium": ("Claude Opus 5.5 (Medium)", "Opus中"),
+    "claude-opus-5-5-high": ("Claude Opus 5.5 (High)", "Opus高"),
 }
 
 DEFAULT_ALLOWED_MODELS_CSV = (
@@ -33,6 +40,20 @@ DEFAULT_ALLOWED_MODELS_CSV = (
     "claude-sonnet-5-5-medium,"
     "claude-opus-5-5-medium"
 )
+
+
+EFFORTS = {
+    "minimal": "极低", "low": "低", "medium": "中", "high": "高",
+    "xhigh": "极高", "max": "最大", "ultra": "超强", "persistent": "持续",
+}
+
+
+def codex_spec(model_id: str) -> Tuple[str, str]:
+    _, name, *rest = model_id.split(":")
+    effort = rest[0] if rest else ""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or (rest and (len(rest) != 1 or effort not in EFFORTS)):
+        raise ValueError(f"无效的 Codex 模型配置 {model_id}")
+    return name, effort
 
 
 def _parse_allowed_models(raw: str, default_model: str) -> Tuple[str, ...]:
@@ -73,11 +94,24 @@ class ServerConfig:
     records_dir: str
     updates_dir: str
 
+    codex_bin: str
+    codex_user: str
+    codex_home: str
+    codex_url: str
+    codex_token: str
+
     def model_label(self, model_id: str) -> str:
+        if model_id.startswith("codex:"):
+            name, effort = codex_spec(model_id)
+            return f"Codex · {name}" + (f" ({effort})" if effort else "")
         meta = MODEL_META.get(model_id)
         return meta[0] if meta else model_id
 
     def model_short_label(self, model_id: str) -> str:
+        if model_id.startswith("codex:"):
+            name, effort = codex_spec(model_id)
+            names = {codex_spec(m)[0] for m in self.allowed_models if m.startswith("codex:")}
+            return ("Codex" if len(names) == 1 else name.removeprefix("gpt-")) + EFFORTS.get(effort, "")
         meta = MODEL_META.get(model_id)
         return meta[1] if meta else model_id[:10]
 
@@ -88,11 +122,30 @@ def load_config() -> ServerConfig:
         os.getenv("SNAPQUIZ_ALLOWED_MODELS", DEFAULT_ALLOWED_MODELS_CSV),
         default_model,
     )
+    extras = ["codex:" + m.strip() for m in os.getenv("SNAPQUIZ_CODEX_MODELS", "").split(",") if m.strip()]
+    allowed_models = tuple(dict.fromkeys((*allowed_models, *extras)))
+    for model in allowed_models:
+        if model.startswith("codex:"):
+            codex_spec(model)
+    url = os.getenv("SNAPQUIZ_CODEX_URL", "").strip()
+    token = os.getenv("SNAPQUIZ_CODEX_TOKEN", "").strip()
+    if url:
+        addr = urlsplit(url)
+        local = addr.hostname in ("localhost", "127.0.0.1", "::1")
+        if not addr.hostname or addr.username or addr.query or not (
+            (addr.scheme == "wss" and token) or (local and addr.scheme == "ws")
+        ):
+            raise ValueError("Codex 跨机连接需要 wss 和 SNAPQUIZ_CODEX_TOKEN")
     bridge_mode = os.getenv("SNAPQUIZ_BRIDGE_MODE", "append").strip().lower()
     if bridge_mode not in ("append", "new"):
         bridge_mode = "append"
 
     return ServerConfig(
+        codex_bin=os.getenv("SNAPQUIZ_CODEX_BIN", "/usr/local/bin/codex"),
+        codex_user=os.getenv("SNAPQUIZ_CODEX_USER", "snapquiz-codex"),
+        codex_home=os.getenv("SNAPQUIZ_CODEX_HOME", "/var/lib/snapquiz-codex"),
+        codex_url=url,
+        codex_token=token,
         bind_host=os.getenv("SNAPQUIZ_HOST", "0.0.0.0").strip() or "0.0.0.0",
         bind_port=int(os.getenv("SNAPQUIZ_PORT", "18765")),
         api_token=os.getenv("SNAPQUIZ_API_TOKEN", "").strip(),
