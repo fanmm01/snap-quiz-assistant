@@ -40,7 +40,7 @@ class CodexQuizRunner:
             self.proc is not None and self.proc.returncode is None)
         ready = alive and self.model is not None
         return dict(warm=ready, initialized=ready, model=self.model if ready else None,
-                    turns_completed=self.turns, max_turns=self.cfg.worker_max_turns)
+                    turns_completed=self.turns, max_turns=self.cfg.codex_max_turns)
 
     async def _connect(self):
         cfg = self.cfg
@@ -149,7 +149,7 @@ class CodexQuizRunner:
     async def _prepare(self, model):
         if self.timer:
             self.timer.cancel()
-        if not self.warm_status()["warm"] or self.turns >= self.cfg.worker_max_turns:
+        if not self.warm_status()["warm"] or self.turns >= self.cfg.codex_max_turns:
             await self._close()
             await self._connect()
         if self.model != model:
@@ -192,7 +192,7 @@ class CodexQuizRunner:
             success = False
             try:
                 async with asyncio.timeout(self.cfg.timeout_sec):
-                    warm = self.warm_status()["warm"] and self.turns < self.cfg.worker_max_turns
+                    warm = self.warm_status()["warm"] and self.turns < self.cfg.codex_max_turns
                     await self._prepare(model)
                     yield dict(type="status", stage="reading_image", message=f"Codex 正在识别截图（{name}）…")
                     info = await self._rpc("thread/start", dict(

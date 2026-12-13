@@ -1,15 +1,20 @@
-"""Hardened async Antigravity CLI (agy) runner with persistent warm stream-json worker.
+"""Hardened async Antigravity CLI (agy) runner with double-buffered standby pre-warming.
 
 Latency & security design:
 - Keeps a warm `agy --input-format stream-json --output-format stream-json` process
   for the active model (up to `worker_max_turns` questions and `worker_idle_sec` idle TTL).
-- Subsequent questions reuse the already-initialized worker (~0.05s dispatch + prompt cache hits),
-  eliminating the 10-15s cold CLI startup overhead.
+- Zero-token background pre-boot: `agy --input-format stream-json` completes its ~14s
+  language-server initialization and emits `{"event": "init"}` BEFORE receiving any stdin
+  prompt (0 tokens, 0 quota consumed).
+- Double-buffered standby handoff: as the active worker approaches `worker_max_turns`
+  (starting at turn `max_turns - 1`), a fresh standby worker is spawned and initialized
+  silently in the background. When turn `max_turns` finishes, the old worker retires
+  asynchronously and the pre-warmed standby worker takes over instantaneously in O(1),
+  eliminating the periodic every-N-turns cold-start stall completely while keeping
+  conversation context strictly bounded.
 - Runs as dropped-privilege `logai-agy` in an isolated 0700 work directory.
 - Per-turn real-time tool-call guard: ONLY `read_file`/`view_file` targeting the exact
   current-turn screenshot file is permitted; any violation immediately kills the process group.
-- Per-turn screenshot files are deleted immediately after each turn completes.
-- Any error, timeout, cancellation, or model switch destroys and replaces the worker cleanly.
 """
 
 from __future__ import annotations
@@ -46,7 +51,6 @@ class AgySecurityViolation(AgyRunnerError):
 def _build_quiz_prompt(image_path: str, turn_no: int, extra_prompt: str = "") -> str:
     extra_block = extra_instructions(extra_prompt)
     if turn_no > 1:
-        # Concise follow-up prompt maximizes prompt-cache hits while strictly isolating this question
         return (
             f"[新题目独立会话 - 第 {turn_no} 轮]\n"
             "完全忽略前面所有历史题目，仅针对下方这一张新截图作答。\n"
@@ -149,16 +153,71 @@ class _WarmAgyWorker:
         self.created_at = time.monotonic()
         self.last_used_at = self.created_at
         self.initialized = False
+        self.init_error: Optional[str] = None
         self.prev_usage: Dict[str, int] = {}
+        self.init_task: asyncio.Task[None] = asyncio.create_task(self._read_until_init())
 
     @property
     def is_alive(self) -> bool:
-        return self.proc.returncode is None and self.proc.stdin is not None and not self.proc.stdin.is_closing()
+        return (
+            self.proc.returncode is None
+            and self.proc.stdin is not None
+            and not self.proc.stdin.is_closing()
+            and self.init_error is None
+        )
 
     def stderr_tail(self) -> str:
         return self.stderr_buf.decode("utf-8", errors="replace").strip()
 
+    async def _read_until_init(self) -> None:
+        """Consume stdout in the background until `event == 'init'` arrives (0 tokens)."""
+        assert self.proc.stdout is not None
+        try:
+            while True:
+                raw_line = await self.proc.stdout.readline()
+                if not raw_line:
+                    if not self.initialized:
+                        self.init_error = (
+                            f"agy 初始化期间意外退出 (rc={self.proc.returncode}): "
+                            f"{self.stderr_tail()[:240]}"
+                        )
+                    return
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if obj.get("event") == "init":
+                    self.initialized = True
+                    init_info = obj.get("init") or {}
+                    if init_info.get("model"):
+                        self.runtime_model = str(init_info["model"])
+                    logger.info(
+                        "Warm agy worker READY (init in %.2fs) pid=%s model=%s",
+                        time.monotonic() - self.created_at,
+                        self.proc.pid,
+                        self.runtime_model,
+                    )
+                    return
+                if obj.get("event") == "result":
+                    res = obj.get("result") or {}
+                    if str(res.get("status") or "").upper() != "SUCCESS":
+                        self.init_error = str(res.get("error") or "agy 初始化失败")
+                        return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.init_error = f"agy 初始化读取异常: {exc}"
+
     async def close(self, *, graceful: bool = False) -> None:
+        if not self.init_task.done():
+            self.init_task.cancel()
+            try:
+                await self.init_task
+            except BaseException:
+                pass
         try:
             if graceful and self.proc.returncode is None and self.proc.stdin is not None:
                 try:
@@ -182,13 +241,34 @@ class _WarmAgyWorker:
 
 
 class AgyQuizRunner:
-    """Async runner managing a persistent warm agy worker for fast sequential solving."""
+    """Async runner with persistent warm worker + double-buffered standby pre-warming."""
 
     def __init__(self, cfg: ServerConfig) -> None:
         self.cfg = cfg
         self._lock = asyncio.Lock()
+        self._standby_lock = asyncio.Lock()
         self._worker: Optional[_WarmAgyWorker] = None
+        self._standby: Optional[_WarmAgyWorker] = None
         self._watchdog_task: Optional[asyncio.Task[None]] = None
+        self._bg_tasks: Set[asyncio.Task[Any]] = set()
+
+    def _track_bg(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    def _retire_in_background(self, worker: Optional[_WarmAgyWorker], *, graceful: bool = True) -> None:
+        if worker is None:
+            return
+
+        async def _do_close() -> None:
+            try:
+                await worker.close(graceful=graceful)
+            except Exception as exc:
+                logger.warning("Background worker close failed: %s", exc)
+
+        self._track_bg(_do_close())
 
     def start_background_tasks(self) -> None:
         if self._watchdog_task is None or self._watchdog_task.done():
@@ -202,13 +282,24 @@ class AgyQuizRunner:
             except BaseException:
                 pass
         async with self._lock:
-            if self._worker is not None:
-                w = self._worker
-                self._worker = None
-                await w.close(graceful=True)
+            w = self._worker
+            self._worker = None
+            async with self._standby_lock:
+                s = self._standby
+                self._standby = None
+            for target in (w, s):
+                if target is not None:
+                    await target.close(graceful=True)
+        for t in list(self._bg_tasks):
+            t.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
 
     def warm_status(self) -> Dict[str, Any]:
         w = self._worker
+        s = self._standby
+        standby_ready = bool(s is not None and s.is_alive and s.initialized)
+        standby_warming = bool(s is not None and s.is_alive and not s.initialized)
         if w is not None and w.is_alive:
             return {
                 "warm": True,
@@ -216,6 +307,8 @@ class AgyQuizRunner:
                 "initialized": w.initialized,
                 "turns_completed": w.turns_completed,
                 "max_turns": self.cfg.worker_max_turns,
+                "standby_ready": standby_ready,
+                "standby_warming": standby_warming,
             }
         return {
             "warm": False,
@@ -223,18 +316,31 @@ class AgyQuizRunner:
             "initialized": False,
             "turns_completed": 0,
             "max_turns": self.cfg.worker_max_turns,
+            "standby_ready": standby_ready,
+            "standby_warming": standby_warming,
         }
 
     async def _idle_watchdog_loop(self) -> None:
         while True:
             await asyncio.sleep(30.0)
+            now = time.monotonic()
+            # Reap dead/idle standby worker
+            async with self._standby_lock:
+                s = self._standby
+                if s is not None:
+                    idle_s = now - s.last_used_at
+                    if not s.is_alive or idle_s >= self.cfg.worker_idle_sec:
+                        logger.info("Recycling idle/dead standby agy worker model=%s idle=%.0fs", s.model, idle_s)
+                        self._standby = None
+                        self._retire_in_background(s, graceful=True)
+
             if self._lock.locked():
                 continue
             async with self._lock:
                 w = self._worker
                 if w is None:
                     continue
-                idle_sec = time.monotonic() - w.last_used_at
+                idle_sec = now - w.last_used_at
                 if not w.is_alive or idle_sec >= self.cfg.worker_idle_sec:
                     logger.info(
                         "Recycling idle/dead agy worker model=%s turns=%d idle=%.0fs",
@@ -246,7 +352,7 @@ class AgyQuizRunner:
                     await w.close(graceful=True)
 
     def _resolve_user_ids(self) -> Tuple[Optional[int], Optional[int]]:
-        if not self.cfg.agy_user:
+        if not self.cfg.agy_user or os.name != "posix":
             return None, None
         import pwd
         pw = pwd.getpwnam(self.cfg.agy_user)
@@ -332,17 +438,58 @@ class AgyQuizRunner:
             stderr_task=stderr_task,
         )
 
+    def _schedule_standby_prewarm(self, model: str) -> None:
+        """Spawn a standby worker in the background so the next cycle has zero cold start."""
+
+        async def _do_prewarm() -> None:
+            async with self._standby_lock:
+                cur = self._standby
+                if cur is not None and cur.is_alive and cur.model == model:
+                    cur.last_used_at = time.monotonic()
+                    return
+                if cur is not None:
+                    self._standby = None
+                    self._retire_in_background(cur, graceful=True)
+                try:
+                    self._standby = await self._spawn_worker(model)
+                    logger.info("Standby agy worker pre-warming started for model=%s", model)
+                except Exception as exc:
+                    logger.warning("Standby pre-warm failed for model=%s: %s", model, exc)
+
+        self._track_bg(_do_prewarm())
+
+    async def _take_matching_standby(self, model: str) -> Optional[_WarmAgyWorker]:
+        async with self._standby_lock:
+            s = self._standby
+            if s is None:
+                return None
+            self._standby = None
+            if s.is_alive and s.model == model:
+                s.last_used_at = time.monotonic()
+                return s
+            self._retire_in_background(s, graceful=True)
+            return None
+
+    async def _clear_standby_if_other_model(self, model: str) -> None:
+        async with self._standby_lock:
+            s = self._standby
+            if s is not None and (not s.is_alive or s.model != model):
+                self._standby = None
+                self._retire_in_background(s, graceful=True)
+
     async def ensure_warm(self, model: str) -> Dict[str, Any]:
-        """Pre-spawn a worker process for `model` if not already running (spends 0 tokens)."""
+        """Pre-spawn and background-init a worker for `model` (spends 0 tokens)."""
         async with self._lock:
+            await self._clear_standby_if_other_model(model)
             w = self._worker
             if w is not None and w.is_alive and w.model == model and w.turns_completed < self.cfg.worker_max_turns:
                 w.last_used_at = time.monotonic()
                 return self.warm_status()
             if w is not None:
                 self._worker = None
-                await w.close(graceful=True)
-            self._worker = await self._spawn_worker(model)
+                self._retire_in_background(w, graceful=True)
+            promoted = await self._take_matching_standby(model)
+            self._worker = promoted if promoted is not None else await self._spawn_worker(model)
             return self.warm_status()
 
     async def solve_stream(
@@ -353,48 +500,97 @@ class AgyQuizRunner:
     ) -> AsyncIterator[Dict[str, Any]]:
         ext = detect_image_ext(image_bytes)
         target_uid, target_gid = self._resolve_user_ids()
+        short_name = self.cfg.model_short_label(model)
 
         yield {"type": "status", "stage": "queued", "message": "已收到截图，准备调用模型…"}
 
         async with self._lock:
+            await self._clear_standby_if_other_model(model)
             w = self._worker
-            reused = False
-            if (
+            if not (
                 w is not None
                 and w.is_alive
                 and w.model == model
                 and w.turns_completed < self.cfg.worker_max_turns
             ):
-                reused = w.initialized
-            else:
                 if w is not None:
                     self._worker = None
-                    await w.close(graceful=True)
-                yield {
-                    "type": "status",
-                    "stage": "starting_agy",
-                    "message": f"首次冷启动 agy ({self.cfg.model_short_label(model)})…",
-                }
-                w = await self._spawn_worker(model)
-                self._worker = w
+                    self._retire_in_background(w, graceful=True)
+                promoted = await self._take_matching_standby(model)
+                if promoted is not None:
+                    w = promoted
+                    self._worker = w
+                    logger.info(
+                        "Promoted standby agy worker model=%s initialized=%s",
+                        model,
+                        w.initialized,
+                    )
+                else:
+                    yield {
+                        "type": "status",
+                        "stage": "starting_agy",
+                        "message": f"首次冷启动 agy ({short_name})…",
+                    }
+                    w = await self._spawn_worker(model)
+                    self._worker = w
 
             turn_no = w.turns_completed + 1
-            if reused:
-                yield {
-                    "type": "status",
-                    "stage": "warm_ready",
-                    "message": f"⚡ 常驻引擎就绪（第 {turn_no}/{self.cfg.worker_max_turns} 轮复用，免启动）…",
-                }
+            was_pre_initialized = w.initialized
+
+            # Pre-warm next standby worker in background when approaching max_turns
+            if turn_no >= max(1, self.cfg.worker_max_turns - 1):
+                self._schedule_standby_prewarm(model)
+
+            if was_pre_initialized:
+                if turn_no == 1:
+                    yield {
+                        "type": "status",
+                        "stage": "warm_ready",
+                        "message": f"⚡ 预热接力引擎就绪（{short_name} · 全新上下文免冷启动）…",
+                    }
+                else:
+                    yield {
+                        "type": "status",
+                        "stage": "warm_ready",
+                        "message": f"⚡ 常驻引擎就绪（第 {turn_no}/{self.cfg.worker_max_turns} 轮复用，免启动）…",
+                    }
             else:
                 yield {
                     "type": "status",
                     "stage": "starting_agy",
-                    "message": f"正在初始化 agy ({self.cfg.model_short_label(model)})…",
+                    "message": f"正在等待 agy 初始化就绪 ({short_name})…",
                 }
 
-            image_path = os.path.join(w.work_dir, f"q_{turn_no}_{uuid.uuid4().hex[:8]}{ext}")
             turn_started = time.monotonic()
+
+            # Wait for background init_task to finish before writing stdin / reading stdout
+            if not w.initialized:
+                init_deadline = turn_started + min(45.0, float(self.cfg.timeout_sec))
+                while not w.init_task.done():
+                    rem = init_deadline - time.monotonic()
+                    if rem <= 0:
+                        if self._worker is w:
+                            self._worker = None
+                        await w.close(graceful=False)
+                        raise AgyRunnerError(f"agy 初始化超时 ({short_name})")
+                    try:
+                        await asyncio.wait_for(asyncio.shield(w.init_task), timeout=min(rem, 10.0))
+                    except asyncio.TimeoutError:
+                        yield {
+                            "type": "status",
+                            "stage": "starting_agy",
+                            "message": f"agy ({short_name}) 正在加载运行环境…",
+                        }
+                if w.init_error or not w.initialized:
+                    err = w.init_error or f"agy 初始化失败: {w.stderr_tail()[:240]}"
+                    if self._worker is w:
+                        self._worker = None
+                    await w.close(graceful=False)
+                    raise AgyRunnerError(err)
+
+            image_path = os.path.join(w.work_dir, f"q_{turn_no}_{uuid.uuid4().hex[:8]}{ext}")
             keep_worker = False
+            reached_max_turns = False
 
             try:
                 with open(image_path, "wb") as fh:
@@ -425,7 +621,6 @@ class AgyQuizRunner:
                 text_deltas = []
                 sent_reading = False
                 sent_answering = False
-                short_name = self.cfg.model_short_label(model)
                 deadline = turn_started + self.cfg.timeout_sec
 
                 while True:
@@ -522,7 +717,6 @@ class AgyQuizRunner:
                 question, answer, explanation = parse_quiz_sections(raw_response)
                 turn_elapsed = round(time.monotonic() - turn_started, 2)
 
-                # Compute per-turn token usage delta from cumulative stream-json counters
                 cum_usage = result_obj.get("usage") or {}
                 turn_usage = {}
                 for k in ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens"):
@@ -534,7 +728,8 @@ class AgyQuizRunner:
                 w.initialized = True
                 w.turns_completed = turn_no
                 w.last_used_at = time.monotonic()
-                keep_worker = w.turns_completed < self.cfg.worker_max_turns and w.is_alive
+                reached_max_turns = w.turns_completed >= self.cfg.worker_max_turns
+                keep_worker = (not reached_max_turns) and w.is_alive
 
                 yield {
                     "type": "result",
@@ -547,7 +742,7 @@ class AgyQuizRunner:
                     "duration_seconds": turn_elapsed,
                     "wall_seconds": turn_elapsed,
                     "usage": turn_usage,
-                    "warm_hit": reused,
+                    "warm_hit": was_pre_initialized,
                     "worker_turn": turn_no,
                     "conversation_id": result_obj.get("conversation_id", ""),
                 }
@@ -561,11 +756,20 @@ class AgyQuizRunner:
                 if not keep_worker:
                     if self._worker is w:
                         self._worker = None
-                    await w.close(graceful=False)
-                    # If we retired cleanly because max turns reached, pre-spawn a clean next worker asynchronously
-                    if w.turns_completed >= self.cfg.worker_max_turns:
-                        logger.info(
-                            "Worker reached max turns (%d); recycled cleanly for model=%s",
-                            self.cfg.worker_max_turns,
-                            model,
-                        )
+                    if reached_max_turns:
+                        # Retire old worker asynchronously and immediately promote pre-warmed standby!
+                        self._retire_in_background(w, graceful=True)
+                        promoted = await self._take_matching_standby(model)
+                        if promoted is not None:
+                            self._worker = promoted
+                            logger.info(
+                                "Seamless handoff after %d turns: promoted standby pid=%s (initialized=%s)",
+                                w.turns_completed,
+                                promoted.proc.pid,
+                                promoted.initialized,
+                            )
+                        else:
+                            # Fallback: start warming a fresh worker in background immediately
+                            self._schedule_standby_prewarm(model)
+                    else:
+                        await w.close(graceful=False)

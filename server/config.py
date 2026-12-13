@@ -87,6 +87,7 @@ class ServerConfig:
     max_image_bytes: int
     worker_max_turns: int
     worker_idle_sec: int
+    codex_max_turns: int
     logai_base_url: str
     logai_bridge_token: str
     default_bridge_group_id: int
@@ -160,6 +161,7 @@ def load_config() -> ServerConfig:
         max_image_bytes=max(512 * 1024, int(os.getenv("SNAPQUIZ_MAX_IMAGE_BYTES", str(8 * 1024 * 1024)))),
         worker_max_turns=max(1, int(os.getenv("SNAPQUIZ_WORKER_MAX_TURNS", "6"))),
         worker_idle_sec=max(60, int(os.getenv("SNAPQUIZ_WORKER_IDLE_SEC", "900"))),
+        codex_max_turns=max(1, int(os.getenv("SNAPQUIZ_CODEX_MAX_TURNS", "100"))),
         logai_base_url=os.getenv("SNAPQUIZ_LOGAI_BASE", "http://127.0.0.1:8000").strip().rstrip("/"),
         logai_bridge_token=os.getenv("SNAPQUIZ_LOGAI_BRIDGE_TOKEN", "").strip(),
         default_bridge_group_id=int(os.getenv("SNAPQUIZ_BRIDGE_GROUP_ID", "0")),
