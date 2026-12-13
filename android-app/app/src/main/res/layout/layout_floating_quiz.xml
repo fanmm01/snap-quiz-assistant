@@ -71,6 +71,17 @@
                 android:layout_weight="1" />
 
             <TextView
+                android:id="@+id/btnToggleDock"
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_pill_model_active"
+                android:gravity="center"
+                android:text="⚡"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp" />
+
+            <TextView
                 android:id="@+id/btnCollapse"
                 android:layout_width="wrap_content"
                 android:layout_height="28dp"
@@ -154,6 +165,18 @@
                 android:textAllCaps="false"
                 android:textColor="#FFFFFF"
                 android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnStartScrollSolve"
+                android:layout_width="match_parent"
+                android:layout_height="38dp"
+                android:layout_marginTop="7dp"
+                android:background="@drawable/bg_btn_secondary"
+                android:text="📜 滚屏截全图答题"
+                android:textAllCaps="false"
+                android:textColor="#E0F2FE"
+                android:textSize="13sp"
                 android:textStyle="bold" />
         </LinearLayout>
 
@@ -398,6 +421,7 @@
                     android:textColorHint="#64748B"
                     android:textSize="13sp" />
 
+                <!-- 3-State Attachment Mode Pills for Text Follow-Up -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -405,24 +429,53 @@
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
 
-                    <CheckBox
-                        android:id="@+id/cbAttachScreenshot"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:buttonTint="#38BDF8"
-                        android:minHeight="0dp"
-                        android:text="附带当前截屏"
+                    <TextView
+                        android:id="@+id/btnAttachNone"
+                        android:layout_width="wrap_content"
+                        android:layout_height="26dp"
+                        android:background="@drawable/bg_pill_model_active"
+                        android:gravity="center"
+                        android:paddingHorizontal="9dp"
+                        android:text="不附图"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp" />
+
+                    <TextView
+                        android:id="@+id/btnAttachSingle"
+                        android:layout_width="wrap_content"
+                        android:layout_height="26dp"
+                        android:layout_marginStart="5dp"
+                        android:background="@drawable/bg_pill_model_item"
+                        android:gravity="center"
+                        android:paddingHorizontal="9dp"
+                        android:text="附单屏"
                         android:textColor="#CBD5E1"
-                        android:textSize="11.5sp" />
+                        android:textSize="11sp" />
+
+                    <TextView
+                        android:id="@+id/btnAttachScroll"
+                        android:layout_width="wrap_content"
+                        android:layout_height="26dp"
+                        android:layout_marginStart="5dp"
+                        android:background="@drawable/bg_pill_model_item"
+                        android:gravity="center"
+                        android:paddingHorizontal="9dp"
+                        android:text="附滚屏全图"
+                        android:textColor="#CBD5E1"
+                        android:textSize="11sp" />
+
+                    <View
+                        android:layout_width="0dp"
+                        android:layout_height="1dp"
+                        android:layout_weight="1" />
 
                     <TextView
                         android:id="@+id/btnCancelTextFollowup"
                         android:layout_width="wrap_content"
-                        android:layout_height="30dp"
+                        android:layout_height="28dp"
                         android:background="@drawable/bg_btn_secondary"
                         android:gravity="center"
-                        android:paddingHorizontal="10dp"
+                        android:paddingHorizontal="9dp"
                         android:text="取消"
                         android:textColor="#E2E8F0"
                         android:textSize="11.5sp" />
@@ -430,14 +483,14 @@
                     <TextView
                         android:id="@+id/btnSendTextFollowup"
                         android:layout_width="wrap_content"
-                        android:layout_height="30dp"
-                        android:layout_marginStart="6dp"
+                        android:layout_height="28dp"
+                        android:layout_marginStart="5dp"
                         android:background="@drawable/bg_btn_primary"
                         android:gravity="center"
-                        android:paddingHorizontal="14dp"
+                        android:paddingHorizontal="12dp"
                         android:text="发送"
                         android:textColor="#FFFFFF"
-                        android:textSize="12sp"
+                        android:textSize="11.5sp"
                         android:textStyle="bold" />
                 </LinearLayout>
             </LinearLayout>
@@ -468,7 +521,20 @@
                     android:layout_weight="1"
                     android:background="@drawable/bg_btn_secondary"
                     android:gravity="center"
-                    android:text="📷 截屏追问"
+                    android:text="📷 截屏"
+                    android:textColor="#E0F2FE"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnScrollFollowup"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_marginStart="5dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:gravity="center"
+                    android:text="📜 滚屏补"
                     android:textColor="#E0F2FE"
                     android:textSize="11.5sp"
                     android:textStyle="bold" />
@@ -477,11 +543,11 @@
                     android:id="@+id/btnTextFollowup"
                     android:layout_width="0dp"
                     android:layout_height="34dp"
-                    android:layout_marginStart="6dp"
+                    android:layout_marginStart="5dp"
                     android:layout_weight="1"
                     android:background="@drawable/bg_btn_secondary"
                     android:gravity="center"
-                    android:text="💬 文字追问"
+                    android:text="💬 文字"
                     android:textColor="#E0F2FE"
                     android:textSize="11.5sp"
                     android:textStyle="bold" />
@@ -490,11 +556,11 @@
                     android:id="@+id/btnSelectCopy"
                     android:layout_width="0dp"
                     android:layout_height="34dp"
-                    android:layout_marginStart="6dp"
+                    android:layout_marginStart="5dp"
                     android:layout_weight="1"
                     android:background="@drawable/bg_btn_secondary"
                     android:gravity="center"
-                    android:text="📋 选词复制"
+                    android:text="📋 复制"
                     android:textColor="#DCFCE7"
                     android:textSize="11.5sp"
                     android:textStyle="bold" />

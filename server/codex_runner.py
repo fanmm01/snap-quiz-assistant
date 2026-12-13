@@ -283,17 +283,19 @@ class CodexQuizRunner:
         model: str,
         prompt_text: str,
         image_bytes: Optional[bytes] = None,
+        images: Optional[List[bytes]] = None,
         native_session_id: Optional[str] = None,
         work_dir: Optional[str] = None,
         allow_tools: bool = True,
         keep_session_open: bool = True,
     ) -> AsyncIterator[Dict[str, Any]]:
-        b64_image: Optional[str] = None
-        mime: Optional[str] = None
-        if image_bytes is not None:
-            ext = detect_image_ext(image_bytes)
+        raw_images: List[bytes] = list(images) if images is not None else ([image_bytes] if image_bytes else [])
+        image_items: List[Dict[str, Any]] = []
+        for raw_img in raw_images:
+            ext = detect_image_ext(raw_img)
             mime = image_mime_type(ext)
-            b64_image = base64.b64encode(image_bytes).decode("ascii")
+            b64 = base64.b64encode(raw_img).decode("ascii")
+            image_items.append({"type": "image", "url": f"data:{mime};base64,{b64}"})
 
         name, effort = codex_spec(model)
         eff_allow_tools = bool(allow_tools) and (self.cfg.tool_policy == "sandboxed")
@@ -349,14 +351,19 @@ class CodexQuizRunner:
                                 raise QuizError("Codex 未启用要求的只读沙箱")
                         self.open_threads[thread] = sess_work_dir
 
-                    if b64_image:
+                    if len(image_items) > 1:
+                        yield {
+                            "type": "status",
+                            "stage": "reading_image",
+                            "message": f"Codex 正在识别 {len(image_items)} 页连续截图（{name}）…",
+                        }
+                    elif len(image_items) == 1:
                         yield {"type": "status", "stage": "reading_image", "message": f"Codex 正在识别截图（{name}）…"}
                     else:
                         yield {"type": "status", "stage": "thinking", "message": f"Codex 正在分析追问（{name}）…"}
 
                     inputs: List[Dict[str, Any]] = [{"type": "text", "text": prompt_text}]
-                    if b64_image and mime:
-                        inputs.append({"type": "image", "url": f"data:{mime};base64,{b64_image}"})
+                    inputs.extend(image_items)
 
                     params: Dict[str, Any] = {"threadId": thread, "input": inputs}
                     if effort:

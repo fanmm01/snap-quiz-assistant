@@ -17,8 +17,14 @@ import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import java.io.ByteArrayOutputStream
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+
+data class CapturedFrame(
+    val jpegBytes: ByteArray,
+    val centerSignature: ByteArray
+)
 
 /**
  * Maintains a SINGLE long-lived MediaProjection + VirtualDisplay + ImageReader session.
@@ -114,21 +120,69 @@ class ScreenCaptureManager(
         jpegQuality: Int = 85,
         onResult: (ByteArray?) -> Unit
     ) {
+        finishCaptureFrame(maxEdgePx, jpegQuality) { frame ->
+            onResult(frame?.jpegBytes)
+        }
+    }
+
+    /**
+     * Collects the cleanest post-hide frame along with a compact 32x32 center-strip luma
+     * signature for bottom-of-page duplicate detection during scrolling capture.
+     */
+    fun finishCaptureFrame(
+        maxEdgePx: Int = 1600,
+        jpegQuality: Int = 82,
+        onResult: (CapturedFrame?) -> Unit
+    ) {
         captureHandler.post {
             val picked = takeCapturedOrWait(extraWaitMs = 300L)
             if (picked == null) {
                 mainHandler.post { onResult(null) }
                 return@post
             }
-            val jpeg = try {
-                encodeScaledJpeg(picked, maxEdgePx, jpegQuality)
+            val frame = try {
+                val sig = computeCenterSignature(picked)
+                val jpeg = encodeScaledJpeg(picked, maxEdgePx, jpegQuality)
+                CapturedFrame(jpegBytes = jpeg, centerSignature = sig)
             } catch (_: Throwable) {
                 null
             } finally {
                 picked.recycle()
             }
-            mainHandler.post { onResult(jpeg) }
+            mainHandler.post { onResult(frame) }
         }
+    }
+
+    /**
+     * Samples a 32x32 grayscale grid from the middle region (x: 15%-85%, y: 28%-72%),
+     * avoiding top status-bar clocks and bottom sticky navigation bars.
+     */
+    private fun computeCenterSignature(src: Bitmap): ByteArray {
+        val grid = 32
+        val out = ByteArray(grid * grid)
+        val w = src.width
+        val h = src.height
+        val x0 = (w * 0.15f).toInt().coerceIn(0, (w - 1).coerceAtLeast(0))
+        val x1 = (w * 0.85f).toInt().coerceIn(x0 + 1, w)
+        val y0 = (h * 0.28f).toInt().coerceIn(0, (h - 1).coerceAtLeast(0))
+        val y1 = (h * 0.72f).toInt().coerceIn(y0 + 1, h)
+        val spanX = (x1 - x0).coerceAtLeast(1)
+        val spanY = (y1 - y0).coerceAtLeast(1)
+
+        var idx = 0
+        for (gy in 0 until grid) {
+            val py = (y0 + (gy * spanY) / grid).coerceIn(0, h - 1)
+            for (gx in 0 until grid) {
+                val px = (x0 + (gx * spanX) / grid).coerceIn(0, w - 1)
+                val c = src.getPixel(px, py)
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                val luma = (r * 30 + g * 59 + b * 11) / 100
+                out[idx++] = luma.toByte()
+            }
+        }
+        return out
     }
 
     private fun takeCapturedOrWait(extraWaitMs: Long): Bitmap? {
@@ -301,5 +355,23 @@ class ScreenCaptureManager(
     fun destroy() {
         stop()
         captureThread.quitSafely()
+    }
+
+    companion object {
+        /**
+         * Returns true when the center region of two consecutive frames is practically identical,
+         * indicating that the scrollable container has reached the bottom (or is non-scrollable).
+         */
+        fun isDuplicateFrame(prevSig: ByteArray, currSig: ByteArray): Boolean {
+            if (prevSig.isEmpty() || prevSig.size != currSig.size) return false
+            var sumDiff = 0L
+            for (i in prevSig.indices) {
+                val a = prevSig[i].toInt() and 0xFF
+                val b = currSig[i].toInt() and 0xFF
+                sumDiff += abs(a - b)
+            }
+            val meanAbsDiff = sumDiff.toDouble() / prevSig.size.toDouble()
+            return meanAbsDiff < 3.5
+        }
     }
 }

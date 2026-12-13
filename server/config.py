@@ -85,6 +85,8 @@ class ServerConfig:
     max_concurrency: int
     timeout_sec: int
     max_image_bytes: int
+    max_images_per_turn: int
+    max_total_image_bytes: int
     worker_max_turns: int
     worker_idle_sec: int
     agy_max_turns: int
@@ -150,6 +152,13 @@ def load_config() -> ServerConfig:
     if tool_policy not in ("sandboxed", "disabled"):
         tool_policy = "sandboxed"
 
+    max_image_bytes = max(512 * 1024, int(os.getenv("SNAPQUIZ_MAX_IMAGE_BYTES", str(8 * 1024 * 1024))))
+    max_images_per_turn = max(1, min(12, int(os.getenv("SNAPQUIZ_MAX_IMAGES_PER_TURN", "8"))))
+    max_total_image_bytes = max(
+        max_image_bytes,
+        int(os.getenv("SNAPQUIZ_MAX_TOTAL_IMAGE_BYTES", str(max_image_bytes * 3))),
+    )
+
     return ServerConfig(
         codex_bin=os.getenv("SNAPQUIZ_CODEX_BIN", "/usr/local/bin/codex"),
         codex_user=os.getenv("SNAPQUIZ_CODEX_USER", "snapquiz-codex"),
@@ -167,7 +176,9 @@ def load_config() -> ServerConfig:
         work_subdir=os.getenv("SNAPQUIZ_WORK_SUBDIR", "snapquiz-work").strip() or "snapquiz-work",
         max_concurrency=max(1, int(os.getenv("SNAPQUIZ_MAX_CONCURRENCY", "2"))),
         timeout_sec=max(30, int(os.getenv("SNAPQUIZ_TIMEOUT_SEC", "150"))),
-        max_image_bytes=max(512 * 1024, int(os.getenv("SNAPQUIZ_MAX_IMAGE_BYTES", str(8 * 1024 * 1024)))),
+        max_image_bytes=max_image_bytes,
+        max_images_per_turn=max_images_per_turn,
+        max_total_image_bytes=max_total_image_bytes,
         worker_max_turns=max(1, int(os.getenv("SNAPQUIZ_WORKER_MAX_TURNS", "6"))),
         worker_idle_sec=max(60, int(os.getenv("SNAPQUIZ_WORKER_IDLE_SEC", "900"))),
         agy_max_turns=max(1, int(os.getenv("SNAPQUIZ_AGY_MAX_TURNS", "100"))),

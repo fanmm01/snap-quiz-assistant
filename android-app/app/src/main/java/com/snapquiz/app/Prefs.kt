@@ -62,6 +62,22 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_ALLOW_TOOLS, true)
         set(value) = sp.edit().putBoolean(KEY_ALLOW_TOOLS, value).apply()
 
+    var showQuickDock: Boolean
+        get() = sp.getBoolean(KEY_SHOW_QUICK_DOCK, true)
+        set(value) = sp.edit().putBoolean(KEY_SHOW_QUICK_DOCK, value).apply()
+
+    var quickDockX: Int
+        get() = sp.getInt(KEY_QUICK_DOCK_X, -1)
+        set(value) = sp.edit().putInt(KEY_QUICK_DOCK_X, value).apply()
+
+    var quickDockY: Int
+        get() = sp.getInt(KEY_QUICK_DOCK_Y, -1)
+        set(value) = sp.edit().putInt(KEY_QUICK_DOCK_Y, value).apply()
+
+    var scrollMaxPages: Int
+        get() = sp.getInt(KEY_SCROLL_MAX_PAGES, 4).coerceIn(2, 8)
+        set(value) = sp.edit().putInt(KEY_SCROLL_MAX_PAGES, value.coerceIn(2, 8)).apply()
+
     fun getModels(): List<ModelOption> {
         val raw = sp.getString(KEY_MODELS_CACHE, null)
         if (!raw.isNullOrBlank()) {
@@ -114,6 +130,10 @@ class Prefs(context: Context) {
         private const val KEY_BRIDGE_GROUP = "bridge_group_id"
         private const val KEY_BRIDGE_MODE = "bridge_mode"
         private const val KEY_ALLOW_TOOLS = "allow_tools"
+        private const val KEY_SHOW_QUICK_DOCK = "show_quick_dock"
+        private const val KEY_QUICK_DOCK_X = "quick_dock_x"
+        private const val KEY_QUICK_DOCK_Y = "quick_dock_y"
+        private const val KEY_SCROLL_MAX_PAGES = "scroll_max_pages"
         private const val KEY_MODELS_CACHE = "models_cache_json"
 
         val DEFAULT_MODELS = listOf(

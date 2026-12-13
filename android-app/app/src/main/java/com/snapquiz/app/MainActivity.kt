@@ -50,6 +50,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etApiToken: EditText
     private lateinit var spModel: Spinner
     private lateinit var cbAllowTools: CheckBox
+    private lateinit var cbShowQuickDock: CheckBox
+    private lateinit var tvScrollMaxPages: TextView
     private lateinit var tvConnStatus: TextView
     private lateinit var etBridgeGroup: EditText
     private lateinit var rgBridgeMode: RadioGroup
@@ -59,6 +61,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnGrantOverlay: Button
     private lateinit var tvNotifStatus: TextView
     private lateinit var btnGrantNotif: Button
+    private lateinit var tvScrollA11yStatus: TextView
+    private lateinit var btnGrantScrollA11y: Button
     private lateinit var tvUpdateStatus: TextView
     private lateinit var btnCheckUpdate: Button
     private lateinit var btnStartOverlay: Button
@@ -109,6 +113,8 @@ class MainActivity : AppCompatActivity() {
         etApiToken = findViewById(R.id.etApiToken)
         spModel = findViewById(R.id.spModel)
         cbAllowTools = findViewById(R.id.cbAllowTools)
+        cbShowQuickDock = findViewById(R.id.cbShowQuickDock)
+        tvScrollMaxPages = findViewById(R.id.tvScrollMaxPages)
         tvConnStatus = findViewById(R.id.tvConnStatus)
         etBridgeGroup = findViewById(R.id.etBridgeGroup)
         rgBridgeMode = findViewById(R.id.rgBridgeMode)
@@ -118,6 +124,8 @@ class MainActivity : AppCompatActivity() {
         btnGrantOverlay = findViewById(R.id.btnGrantOverlay)
         tvNotifStatus = findViewById(R.id.tvNotifStatus)
         btnGrantNotif = findViewById(R.id.btnGrantNotif)
+        tvScrollA11yStatus = findViewById(R.id.tvScrollA11yStatus)
+        btnGrantScrollA11y = findViewById(R.id.btnGrantScrollA11y)
         tvUpdateStatus = findViewById(R.id.tvUpdateStatus)
         btnCheckUpdate = findViewById(R.id.btnCheckUpdate)
         btnStartOverlay = findViewById(R.id.btnStartOverlay)
@@ -130,6 +138,22 @@ class MainActivity : AppCompatActivity() {
         cbAllowTools.isChecked = prefs.allowTools
         cbAllowTools.setOnCheckedChangeListener { _, isChecked ->
             prefs.allowTools = isChecked
+        }
+        cbShowQuickDock.isChecked = prefs.showQuickDock
+        cbShowQuickDock.setOnCheckedChangeListener { _, isChecked ->
+            prefs.showQuickDock = isChecked
+            FloatingQuizService.refreshQuickDockVisibility(isChecked)
+        }
+        tvScrollMaxPages.text = "${prefs.scrollMaxPages} 页"
+        findViewById<View>(R.id.btnPagesMinus).setOnClickListener {
+            val next = (prefs.scrollMaxPages - 1).coerceIn(2, 8)
+            prefs.scrollMaxPages = next
+            tvScrollMaxPages.text = "$next 页"
+        }
+        findViewById<View>(R.id.btnPagesPlus).setOnClickListener {
+            val next = (prefs.scrollMaxPages + 1).coerceIn(2, 8)
+            prefs.scrollMaxPages = next
+            tvScrollMaxPages.text = "$next 页"
         }
         if (prefs.bridgeMode == "new") {
             rbModeNew.isChecked = true
@@ -156,6 +180,10 @@ class MainActivity : AppCompatActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
+        }
+
+        btnGrantScrollA11y.setOnClickListener {
+            showAccessibilityGuideDialog()
         }
 
         btnCheckUpdate.setOnClickListener {
@@ -259,6 +287,7 @@ class MainActivity : AppCompatActivity() {
         prefs.bridgeGroupId = etBridgeGroup.text.toString().ifBlank { BuildConfig.DEFAULT_BRIDGE_GROUP }
         prefs.bridgeMode = if (rbModeNew.isChecked) "new" else "append"
         prefs.allowTools = cbAllowTools.isChecked
+        prefs.showQuickDock = cbShowQuickDock.isChecked
         val pos = spModel.selectedItemPosition
         currentModels.getOrNull(pos)?.let { prefs.modelId = it.id }
     }
@@ -275,6 +304,47 @@ class MainActivity : AppCompatActivity() {
         tvNotifStatus.setTextColor(if (notifOk) 0xFF4ADE80.toInt() else 0xFFFDE68A.toInt())
         btnGrantNotif.isEnabled = !notifOk
         btnGrantNotif.alpha = if (notifOk) 0.45f else 1.0f
+
+        val a11yOk = SnapQuizScrollService.isReady(this)
+        tvScrollA11yStatus.text = if (a11yOk) {
+            "自动滚屏手势（可选）：已开启 ✓"
+        } else {
+            "自动滚屏手势（可选）：未开启（支持手动连截）"
+        }
+        tvScrollA11yStatus.setTextColor(if (a11yOk) 0xFF4ADE80.toInt() else 0xFF94A3B8.toInt())
+        btnGrantScrollA11y.text = if (a11yOk) "已开启" else "去开启"
+        btnGrantScrollA11y.alpha = if (a11yOk) 0.55f else 1.0f
+    }
+
+    private fun showAccessibilityGuideDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("开启自动滚屏手势（可选）")
+            .setMessage(
+                "开启「SnapQuiz 自动滚屏手势」后，点击「滚屏截全图」可自动平滑翻页并触底止停。\n\n" +
+                    "隐私说明：该服务仅发送滑动手势，严格禁止读取任何屏幕文字、输入或密码。\n\n" +
+                    "若 Android 13–15 提示「受限设置」，请先点「打开应用信息」→ 右上角 ⋮ → 允许受限设置，再前往无障碍开启。\n" +
+                    "（不开启也可零权限使用手动连截打包功能）"
+            )
+            .setPositiveButton("前往无障碍设置") { _, _ ->
+                try {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                } catch (_: Throwable) {
+                    Toast.makeText(this, "无法直接打开无障碍设置，请从系统设置进入", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNeutralButton("打开应用信息") { _, _ ->
+                try {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+            .setNegativeButton("暂不开启", null)
+            .show()
     }
 
     private fun hasNotifPermission(): Boolean {

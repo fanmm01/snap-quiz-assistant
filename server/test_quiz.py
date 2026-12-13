@@ -194,7 +194,8 @@ for line in sys.stdin:
         st["turns"] += 1
         prompt_items = params.get("prompt") or []
         text = " ".join(p.get("text", "") for p in prompt_items if p.get("type") == "text")
-        has_img = any(p.get("type") == "image" and p.get("data") for p in prompt_items)
+        img_count = sum(1 for p in prompt_items if p.get("type") == "image" and p.get("data"))
+        has_img = img_count > 0
 
         if "TRIGGER_STALL" in text:
             # Wait for session/cancel notification then respond cancelled
@@ -323,9 +324,9 @@ for line in sys.stdin:
             body = "【题目】搜索题\n【答案】2024年10月\n【解析】通过联网搜索确认"
         else:
             body = (
-                f"【题目】sid={sid} turn={st['turns']} model={st['model']} img={has_img}\n"
+                f"【题目】sid={sid} turn={st['turns']} model={st['model']} img={has_img} imgs={img_count}\n"
                 f"【答案】T{st['turns']}\n"
-                f"【解析】上下文正常 sid={sid} model={st['model']}"
+                f"【解析】上下文正常 sid={sid} model={st['model']} imgs={img_count}"
             )
 
         send({
@@ -482,6 +483,7 @@ class DualEngineV13Test(IsolatedAsyncioTestCase):
         self,
         *,
         image: bytes | None = IMAGE,
+        images: list[bytes] | None = None,
         model: str = CODEX_MODEL,
         stream: bool = False,
         session_id: str = "",
@@ -491,7 +493,10 @@ class DualEngineV13Test(IsolatedAsyncioTestCase):
         allow_tools: str | None = None,
     ):
         data = FormData()
-        if image is not None:
+        if images is not None:
+            for idx, img_b in enumerate(images, start=1):
+                data.add_field("image", img_b, filename=f"page_{idx}.png")
+        elif image is not None:
             data.add_field("image", image, filename="test.png")
         data.add_field("model", model)
         data.add_field("stream", "1" if stream else "0")
@@ -673,3 +678,36 @@ class DualEngineV13Test(IsolatedAsyncioTestCase):
         self.runner.agy.cfg = replace(self.runner.agy.cfg, timeout_sec=30)
         r_ok = await (await self.solve(model=AGY_MODEL)).json()
         self.assertEqual(r_ok["status"], "ok")
+
+    async def test_multi_image_scroll_capture_both_engines_and_limit(self):
+        # 1. agy acp 3-page scrolling screenshot initial question
+        r1 = await (await self.solve(images=[IMAGE, IMAGE, IMAGE], model=AGY_MODEL)).json()
+        self.assertEqual(r1["status"], "ok")
+        self.assertIn("imgs=3", r1["question"])
+        sid = r1["session_id"]
+
+        # 2. agy acp 2-page scrolling screenshot + text follow-up
+        r2 = await (
+            await self.solve(
+                images=[IMAGE, IMAGE],
+                model=AGY_MODEL,
+                session_id=sid,
+                followup_text="合并这两页补充代码再分析",
+            )
+        ).json()
+        self.assertEqual(r2["status"], "ok")
+        self.assertEqual(r2["turn_index"], 2)
+        self.assertIn("imgs=2", r2["explanation"])
+        self.assertIn("文字+滚屏追问(2页)", self.bridge_pushes[-1]["content"])
+
+        # 3. Codex 3-page scrolling screenshot initial question
+        self.mode = "ok"
+        r3 = await (await self.solve(images=[IMAGE, IMAGE, IMAGE], model=CODEX_MODEL)).json()
+        self.assertEqual(r3["status"], "ok")
+        codex_imgs = [item for item in self.last["input"] if item.get("type") == "image"]
+        self.assertEqual(len(codex_imgs), 3)
+        self.assertIn("连续滚动截取", self.last["input"][0]["text"])
+
+        # 4. Exceeding max_images_per_turn (default 8) returns HTTP 400
+        too_many = await self.solve(images=[IMAGE] * 9, model=AGY_MODEL)
+        self.assertEqual(too_many.status, 400)

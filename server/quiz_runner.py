@@ -165,6 +165,7 @@ class QuizRunner:
         model: str,
         extra_prompt: str = "",
         *,
+        images: Optional[List[bytes]] = None,
         session_id: str = "",
         followup_text: str = "",
         close_session_id: str = "",
@@ -177,6 +178,7 @@ class QuizRunner:
             if allow_tools is None
             else (bool(allow_tools) and self.cfg.tool_policy == "sandboxed")
         )
+        eff_images: List[bytes] = list(images) if images is not None else ([image_bytes] if image_bytes else [])
 
         # Explicitly close previous question session when user starts a new question
         clean_close = (close_session_id or "").strip()
@@ -188,15 +190,19 @@ class QuizRunner:
         is_followup = bool(clean_sid)
 
         if not is_followup:
-            if not image_bytes:
+            if not eff_images:
                 raise QuizError("新题目必须上传截图")
             await self._evict_if_full()
-            prompt_text = answer_instructions(extra_prompt, allow_tools=eff_allow_tools)
+            prompt_text = answer_instructions(
+                extra_prompt,
+                allow_tools=eff_allow_tools,
+                image_count=len(eff_images),
+            )
             final_res: Optional[Dict[str, Any]] = None
             async for ev in target_engine.solve_turn_stream(
                 model=model,
                 prompt_text=prompt_text,
-                image_bytes=image_bytes,
+                images=eff_images,
                 allow_tools=eff_allow_tools,
                 keep_session_open=True,
             ):
@@ -240,13 +246,18 @@ class QuizRunner:
             yield final_res
             return
 
-        # Follow-up mode (screenshot supplement, text follow-up, or both)
-        if not image_bytes and not clean_followup:
+        # Follow-up mode (screenshot supplement, scrolling multi-page supplement, text follow-up, or combined)
+        if not eff_images and not clean_followup:
             raise QuizError("追问需要提供补充截图或文字问题")
 
-        if image_bytes and clean_followup:
+        img_n = len(eff_images)
+        if img_n > 1 and clean_followup:
+            followup_kind = f"文字+滚屏追问({img_n}页)"
+        elif img_n > 1:
+            followup_kind = f"滚屏补充({img_n}页)"
+        elif img_n == 1 and clean_followup:
             followup_kind = "截屏+文字追问"
-        elif image_bytes:
+        elif img_n == 1:
             followup_kind = "截屏补充"
         else:
             followup_kind = "文字追问"
@@ -263,7 +274,7 @@ class QuizRunner:
             existing, target_engine_name, model, eff_allow_tools
         ):
             prompt_text = followup_instructions(
-                has_image=bool(image_bytes),
+                image_count=img_n,
                 followup_text=clean_followup,
                 allow_tools=eff_allow_tools,
             )
@@ -271,7 +282,7 @@ class QuizRunner:
                 async for ev in target_engine.solve_turn_stream(
                     model=model,
                     prompt_text=prompt_text,
-                    image_bytes=image_bytes,
+                    images=eff_images,
                     native_session_id=existing.native_session_id,
                     work_dir=existing.work_dir,
                     allow_tools=eff_allow_tools,
@@ -294,7 +305,7 @@ class QuizRunner:
                 context_prefix = build_cross_engine_context(existing.history)
                 await self._close_native(existing)
             prompt_text = followup_instructions(
-                has_image=bool(image_bytes),
+                image_count=img_n,
                 followup_text=clean_followup,
                 allow_tools=eff_allow_tools,
                 context_prefix=context_prefix,
@@ -302,7 +313,7 @@ class QuizRunner:
             async for ev in target_engine.solve_turn_stream(
                 model=model,
                 prompt_text=prompt_text,
-                image_bytes=image_bytes,
+                images=eff_images,
                 native_session_id=None,
                 work_dir=None,
                 allow_tools=eff_allow_tools,

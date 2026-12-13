@@ -18,6 +18,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
@@ -26,7 +27,6 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -59,6 +59,9 @@ class FloatingQuizService : Service() {
         val toolCallsUsed: Int
     )
 
+    private enum class BubbleMode { IDLE, BUSY, ANSWER_GREEN }
+    private enum class TextAttachMode { NONE, SINGLE, SCROLL }
+
     private lateinit var prefs: Prefs
     private lateinit var windowManager: WindowManager
     private lateinit var captureManager: ScreenCaptureManager
@@ -68,15 +71,28 @@ class FloatingQuizService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var solveJob: Job? = null
 
+    // Primary overlay window
     private var rootView: OverlayRootLayout? = null
     private var layoutParams: WindowManager.LayoutParams? = null
 
-    // UI views
+    // Independent Quick-Action Floating Dock (1-tap Next / Supplement; long-press Scroll)
+    private var quickDockView: View? = null
+    private var quickDockParams: WindowManager.LayoutParams? = null
+
+    // Transient Scroll Capture / Manual Multi-Capture Bar
+    private var scrollBarView: View? = null
+    private var scrollBarParams: WindowManager.LayoutParams? = null
+    private var tvScrollBarStatus: TextView? = null
+    private var btnScrollAddPage: TextView? = null
+    private var btnScrollFinish: TextView? = null
+
+    // Primary UI views
     private lateinit var bubbleContainer: View
     private lateinit var tvBubbleLabel: TextView
     private lateinit var cardContainer: View
     private lateinit var headerBar: View
     private lateinit var tvFloatModel: TextView
+    private lateinit var btnToggleDock: TextView
     private lateinit var paneModelPicker: View
     private lateinit var modelChipRow: LinearLayout
     private lateinit var effortChipRow: LinearLayout
@@ -101,7 +117,10 @@ class FloatingQuizService : Service() {
 
     private lateinit var paneTextFollowup: View
     private lateinit var etFollowupInput: EditText
-    private lateinit var cbAttachScreenshot: CheckBox
+    private lateinit var btnAttachNone: TextView
+    private lateinit var btnAttachSingle: TextView
+    private lateinit var btnAttachScroll: TextView
+    private var textAttachMode: TextAttachMode = TextAttachMode.NONE
 
     private lateinit var tvErrorMsg: TextView
     private lateinit var btnErrorBack: Button
@@ -125,8 +144,20 @@ class FloatingQuizService : Service() {
     private var activeFollowupUserText = ""
     private var lastFailedFollowupText: String? = null
     private var lastFailedFollowupHadImage: Boolean = false
+    private var lastFailedWasScroll: Boolean = false
 
-    private enum class BubbleMode { IDLE, BUSY, ANSWER_GREEN }
+    // Scroll / Multi-page capture state
+    private var isScrollCapturing = false
+    private var scrollCaptureRunId = 0
+    private val scrollPages = ArrayList<ByteArray>()
+    private var scrollLastSignature: ByteArray? = null
+    private var scrollIsFollowup = false
+    private var scrollFollowupText: String? = null
+    private var scrollPreserveCollapsed = false
+    private var scrollAutoMode = false
+    private var scrollStopRequested = false
+    private var scrollMaxPagesCurrent = 4
+    private var scrollBusyFrame = false
 
     override fun onCreate() {
         super.onCreate()
@@ -136,6 +167,7 @@ class FloatingQuizService : Service() {
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         captureManager = ScreenCaptureManager(this) {
             needsReauth = true
+            abortScrollCapture(restoreOverlays = true)
             apiClient.cancelCurrent()
             showError("录屏会话已结束，请重新授权截屏权限", reauth = true, canReturnResult = false)
         }
@@ -179,6 +211,8 @@ class FloatingQuizService : Service() {
 
         needsReauth = false
         ensureOverlayAttached()
+        ensureQuickDockAttached()
+        updateQuickDockUi(prefs.showQuickDock)
         refreshModelBadgeAndChips()
         showIdle()
 
@@ -254,6 +288,7 @@ class FloatingQuizService : Service() {
         cardContainer = view.findViewById(R.id.cardContainer)
         headerBar = view.findViewById(R.id.headerBar)
         tvFloatModel = view.findViewById(R.id.tvFloatModel)
+        btnToggleDock = view.findViewById(R.id.btnToggleDock)
         paneModelPicker = view.findViewById(R.id.paneModelPicker)
         modelChipRow = view.findViewById(R.id.modelChipRow)
         effortChipRow = view.findViewById(R.id.effortChipRow)
@@ -278,7 +313,9 @@ class FloatingQuizService : Service() {
 
         paneTextFollowup = view.findViewById(R.id.paneTextFollowup)
         etFollowupInput = view.findViewById(R.id.etFollowupInput)
-        cbAttachScreenshot = view.findViewById(R.id.cbAttachScreenshot)
+        btnAttachNone = view.findViewById(R.id.btnAttachNone)
+        btnAttachSingle = view.findViewById(R.id.btnAttachSingle)
+        btnAttachScroll = view.findViewById(R.id.btnAttachScroll)
 
         tvErrorMsg = view.findViewById(R.id.tvErrorMsg)
         btnErrorBack = view.findViewById(R.id.btnErrorBack)
@@ -293,6 +330,18 @@ class FloatingQuizService : Service() {
                 refreshModelBadgeAndChips()
                 paneModelPicker.visibility = View.VISIBLE
             }
+        }
+
+        // Toggle Quick-Action Floating Dock right from header
+        btnToggleDock.setOnClickListener {
+            val next = !prefs.showQuickDock
+            prefs.showQuickDock = next
+            updateQuickDockUi(next)
+            Toast.makeText(
+                this,
+                if (next) "已开启快捷副浮条（点「下/补」直达，长按滚屏）" else "已隐藏快捷副浮条",
+                Toast.LENGTH_SHORT
+            ).show()
         }
 
         // Quick 1-tap whole-section copy + long-press native partial selection sheet
@@ -314,10 +363,20 @@ class FloatingQuizService : Service() {
             openTextSelectSheet("explanation")
         }
 
-        // Follow-up controls
-        view.findViewById<View>(R.id.btnScreenshotFollowup).setOnClickListener {
+        // Follow-up controls (single screenshot, scroll multi-page, text + optional single/scroll)
+        val btnShotFu = view.findViewById<View>(R.id.btnScreenshotFollowup)
+        btnShotFu.setOnClickListener {
             hideTextFollowupInput()
-            triggerScreenshotFollowup(followupText = null)
+            triggerScreenshotFollowup(followupText = null, preserveCollapsed = false)
+        }
+        btnShotFu.setOnLongClickListener {
+            hideTextFollowupInput()
+            startScrollCaptureFlow(isFollowup = true, followupText = null, preserveCollapsed = false)
+            true
+        }
+        view.findViewById<View>(R.id.btnScrollFollowup).setOnClickListener {
+            hideTextFollowupInput()
+            startScrollCaptureFlow(isFollowup = true, followupText = null, preserveCollapsed = false)
         }
         view.findViewById<View>(R.id.btnTextFollowup).setOnClickListener {
             if (paneTextFollowup.visibility == View.VISIBLE) {
@@ -326,6 +385,11 @@ class FloatingQuizService : Service() {
                 showTextFollowupInput()
             }
         }
+        btnAttachNone.setOnClickListener { selectTextAttachMode(TextAttachMode.NONE) }
+        btnAttachSingle.setOnClickListener { selectTextAttachMode(TextAttachMode.SINGLE) }
+        btnAttachScroll.setOnClickListener { selectTextAttachMode(TextAttachMode.SCROLL) }
+        selectTextAttachMode(TextAttachMode.NONE)
+
         view.findViewById<View>(R.id.btnCancelTextFollowup).setOnClickListener {
             hideTextFollowupInput()
         }
@@ -345,9 +409,22 @@ class FloatingQuizService : Service() {
         view.findViewById<View>(R.id.btnCollapse).setOnClickListener { setCollapsed(true) }
         view.findViewById<View>(R.id.btnResultCollapse).setOnClickListener { setCollapsed(true) }
         view.findViewById<View>(R.id.btnClose).setOnClickListener { stopSelf() }
-        view.findViewById<View>(R.id.btnStartSolve).setOnClickListener { triggerNewQuestionCapture() }
-        view.findViewById<View>(R.id.btnNextQuestion).setOnClickListener { triggerNewQuestionCapture() }
+        view.findViewById<View>(R.id.btnStartSolve).setOnClickListener {
+            triggerNewQuestionCapture(preserveCollapsed = false)
+        }
+        view.findViewById<View>(R.id.btnStartScrollSolve).setOnClickListener {
+            startScrollCaptureFlow(isFollowup = false, followupText = null, preserveCollapsed = false)
+        }
+        val btnNext = view.findViewById<View>(R.id.btnNextQuestion)
+        btnNext.setOnClickListener {
+            triggerNewQuestionCapture(preserveCollapsed = false)
+        }
+        btnNext.setOnLongClickListener {
+            startScrollCaptureFlow(isFollowup = false, followupText = null, preserveCollapsed = false)
+            true
+        }
         view.findViewById<View>(R.id.btnCancelSolve).setOnClickListener { cancelSolve() }
+
         btnErrorBack.setOnClickListener {
             if (sessionTurns.isNotEmpty() && !needsReauth) {
                 restoreResultPane()
@@ -362,17 +439,23 @@ class FloatingQuizService : Service() {
                 }
                 startActivity(i)
                 stopSelf()
+            } else if (lastFailedWasScroll) {
+                startScrollCaptureFlow(
+                    isFollowup = activeRequestIsFollowup && !currentSessionId.isNullOrBlank(),
+                    followupText = lastFailedFollowupText,
+                    preserveCollapsed = false
+                )
             } else if (activeRequestIsFollowup && !currentSessionId.isNullOrBlank()) {
                 val retryText = lastFailedFollowupText
                 if (lastFailedFollowupHadImage) {
-                    triggerScreenshotFollowup(retryText)
+                    triggerScreenshotFollowup(retryText, preserveCollapsed = false)
                 } else if (!retryText.isNullOrBlank()) {
                     startFollowupTextRequest(retryText)
                 } else {
-                    triggerScreenshotFollowup(null)
+                    triggerScreenshotFollowup(null, preserveCollapsed = false)
                 }
             } else {
-                triggerNewQuestionCapture()
+                triggerNewQuestionCapture(preserveCollapsed = false)
             }
         }
         btnToggleQuestion.setOnClickListener {
@@ -408,6 +491,166 @@ class FloatingQuizService : Service() {
         }
         layoutParams = params
         windowManager.addView(view, params)
+    }
+
+    private fun ensureQuickDockAttached() {
+        if (quickDockView != null) return
+
+        val dock = LayoutInflater.from(this).inflate(R.layout.layout_quick_dock, null)
+        quickDockView = dock
+
+        val btnDockNext = dock.findViewById<View>(R.id.btnDockNext)
+        val btnDockSupp = dock.findViewById<View>(R.id.btnDockSupplement)
+
+        attachDockInteractiveTouch(
+            target = btnDockNext,
+            onClick = { triggerNewQuestionCapture(preserveCollapsed = isCollapsed) },
+            onLongPress = {
+                startScrollCaptureFlow(
+                    isFollowup = false,
+                    followupText = null,
+                    preserveCollapsed = isCollapsed
+                )
+            }
+        )
+        attachDockInteractiveTouch(
+            target = btnDockSupp,
+            onClick = { triggerScreenshotFollowup(followupText = null, preserveCollapsed = isCollapsed) },
+            onLongPress = {
+                startScrollCaptureFlow(
+                    isFollowup = true,
+                    followupText = null,
+                    preserveCollapsed = isCollapsed
+                )
+            }
+        )
+        attachDockInteractiveTouch(target = dock, onClick = null, onLongPress = null)
+
+        val dm = resources.displayMetrics
+        val defaultX = (dm.widthPixels - (58 * dm.density).toInt()).coerceAtLeast(8)
+        val defaultY = (dm.heightPixels * 0.45f).toInt()
+        val initX = prefs.quickDockX.let { if (it >= 0) it.coerceIn(0, dm.widthPixels - 48) else defaultX }
+        val initY = prefs.quickDockY.let { if (it >= 0) it.coerceIn(0, dm.heightPixels - 96) else defaultY }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = initX
+            y = initY
+        }
+        quickDockParams = params
+        windowManager.addView(dock, params)
+    }
+
+    private fun attachDockInteractiveTouch(
+        target: View,
+        onClick: (() -> Unit)?,
+        onLongPress: (() -> Unit)?
+    ) {
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        var startX = 0
+        var startY = 0
+        var downRawX = 0f
+        var downRawY = 0f
+        var moved = false
+        var longPressed = false
+        var lpRunnable: Runnable? = null
+
+        target.setOnTouchListener { v, event ->
+            val params = quickDockParams ?: return@setOnTouchListener false
+            val dock = quickDockView ?: return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = params.x
+                    startY = params.y
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    moved = false
+                    longPressed = false
+                    lpRunnable?.let { mainHandler.removeCallbacks(it) }
+                    if (onLongPress != null) {
+                        val r = Runnable {
+                            if (!moved) {
+                                longPressed = true
+                                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                onLongPress()
+                            }
+                        }
+                        lpRunnable = r
+                        mainHandler.postDelayed(r, 450L)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (!moved && hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+                        moved = true
+                        lpRunnable?.let { mainHandler.removeCallbacks(it) }
+                    }
+                    if (moved) {
+                        val dm = resources.displayMetrics
+                        val maxX = (dm.widthPixels - dock.width).coerceAtLeast(0)
+                        val maxY = (dm.heightPixels - dock.height).coerceAtLeast(0)
+                        params.x = (startX + dx.toInt()).coerceIn(0, maxX)
+                        params.y = (startY + dy.toInt()).coerceIn(0, maxY)
+                        try {
+                            windowManager.updateViewLayout(dock, params)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    lpRunnable?.let { mainHandler.removeCallbacks(it) }
+                    if (moved) {
+                        prefs.quickDockX = params.x
+                        prefs.quickDockY = params.y
+                    } else if (!longPressed && onClick != null) {
+                        v.performClick()
+                        onClick()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    lpRunnable?.let { mainHandler.removeCallbacks(it) }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun updateQuickDockUi(show: Boolean) {
+        if (::btnToggleDock.isInitialized) {
+            btnToggleDock.setBackgroundResource(
+                if (show) R.drawable.bg_pill_model_active else R.drawable.bg_btn_secondary
+            )
+            btnToggleDock.alpha = if (show) 1.0f else 0.55f
+        }
+        val dock = quickDockView ?: return
+        if (!isScrollCapturing) {
+            dock.visibility = if (show) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun selectTextAttachMode(mode: TextAttachMode) {
+        textAttachMode = mode
+        val pairs = listOf(
+            btnAttachNone to TextAttachMode.NONE,
+            btnAttachSingle to TextAttachMode.SINGLE,
+            btnAttachScroll to TextAttachMode.SCROLL
+        )
+        for ((btn, m) in pairs) {
+            val active = (m == mode)
+            btn.setBackgroundResource(if (active) R.drawable.bg_pill_model_active else R.drawable.bg_pill_model_item)
+            btn.setTextColor(if (active) 0xFFFFFFFF.toInt() else 0xFFCBD5E1.toInt())
+        }
     }
 
     private fun copyToClipboard(label: String, text: String) {
@@ -510,19 +753,23 @@ class FloatingQuizService : Service() {
 
     private fun submitTextFollowup() {
         val text = etFollowupInput.text?.toString()?.trim().orEmpty()
-        val withScreenshot = cbAttachScreenshot.isChecked
-        if (text.isEmpty() && !withScreenshot) {
-            Toast.makeText(this, "请输入追问内容，或勾选「附带当前截屏」", Toast.LENGTH_SHORT).show()
+        val mode = textAttachMode
+        if (text.isEmpty() && mode == TextAttachMode.NONE) {
+            Toast.makeText(this, "请输入追问内容，或选择附带单屏/滚屏全图", Toast.LENGTH_SHORT).show()
             return
         }
         etFollowupInput.setText("")
-        cbAttachScreenshot.isChecked = false
+        selectTextAttachMode(TextAttachMode.NONE)
         hideTextFollowupInput()
 
-        if (withScreenshot) {
-            triggerScreenshotFollowup(text.ifBlank { null })
-        } else {
-            startFollowupTextRequest(text)
+        when (mode) {
+            TextAttachMode.NONE -> startFollowupTextRequest(text)
+            TextAttachMode.SINGLE -> triggerScreenshotFollowup(text.ifBlank { null }, preserveCollapsed = false)
+            TextAttachMode.SCROLL -> startScrollCaptureFlow(
+                isFollowup = true,
+                followupText = text.ifBlank { null },
+                preserveCollapsed = false
+            )
         }
     }
 
@@ -701,11 +948,14 @@ class FloatingQuizService : Service() {
         }
     }
 
-    private fun triggerNewQuestionCapture() {
+    private fun triggerNewQuestionCapture(preserveCollapsed: Boolean) {
         if (!captureManager.isActive) {
             needsReauth = true
             showError("录屏会话未就绪，请重新授权截屏权限", reauth = true, canReturnResult = false)
             return
+        }
+        if (isScrollCapturing) {
+            abortScrollCapture(restoreOverlays = true)
         }
 
         hideTextFollowupInput()
@@ -720,27 +970,32 @@ class FloatingQuizService : Service() {
         activeFollowupUserText = ""
         lastFailedFollowupText = null
         lastFailedFollowupHadImage = false
+        lastFailedWasScroll = false
 
-        captureCleanScreenshot { jpegBytes ->
+        captureSingleCleanFrame(preserveCollapsed = preserveCollapsed) { frame ->
             executeSolveRequest(
-                jpegBytes = jpegBytes,
+                jpegPages = listOf(frame.jpegBytes),
                 sessionId = null,
                 followupText = null,
                 closeSessionId = prevSessionId,
-                initialStatus = "正在上传截图 (${jpegBytes.size / 1024} KB)…"
+                initialStatus = "正在上传截图 (${frame.jpegBytes.size / 1024} KB)…",
+                preserveCollapsed = preserveCollapsed
             )
         }
     }
 
-    private fun triggerScreenshotFollowup(followupText: String?) {
+    private fun triggerScreenshotFollowup(followupText: String?, preserveCollapsed: Boolean) {
         if (!captureManager.isActive) {
             needsReauth = true
             showError("录屏会话未就绪，请重新授权截屏权限", reauth = true, canReturnResult = false)
             return
         }
+        if (isScrollCapturing) {
+            abortScrollCapture(restoreOverlays = true)
+        }
         val sid = currentSessionId
         if (sid.isNullOrBlank()) {
-            triggerNewQuestionCapture()
+            triggerNewQuestionCapture(preserveCollapsed = preserveCollapsed)
             return
         }
 
@@ -749,14 +1004,16 @@ class FloatingQuizService : Service() {
         activeFollowupKindLabel = if (followupText.isNullOrBlank()) "截屏补充" else "截屏+文字追问"
         lastFailedFollowupText = followupText
         lastFailedFollowupHadImage = true
+        lastFailedWasScroll = false
 
-        captureCleanScreenshot { jpegBytes ->
+        captureSingleCleanFrame(preserveCollapsed = preserveCollapsed) { frame ->
             executeSolveRequest(
-                jpegBytes = jpegBytes,
+                jpegPages = listOf(frame.jpegBytes),
                 sessionId = sid,
                 followupText = followupText,
                 closeSessionId = null,
-                initialStatus = "正在上传补充截图 (${jpegBytes.size / 1024} KB)…"
+                initialStatus = "正在上传补充截图 (${frame.jpegBytes.size / 1024} KB)…",
+                preserveCollapsed = preserveCollapsed
             )
         }
     }
@@ -773,59 +1030,401 @@ class FloatingQuizService : Service() {
         activeFollowupKindLabel = "文字追问"
         lastFailedFollowupText = followupText
         lastFailedFollowupHadImage = false
+        lastFailedWasScroll = false
 
         executeSolveRequest(
-            jpegBytes = null,
+            jpegPages = emptyList(),
             sessionId = sid,
             followupText = followupText,
             closeSessionId = null,
-            initialStatus = "正在发送文字追问…"
+            initialStatus = "正在发送文字追问…",
+            preserveCollapsed = false
         )
     }
 
-    private fun captureCleanScreenshot(onCaptured: (ByteArray) -> Unit) {
+    /**
+     * Captures a single clean frame while hiding BOTH main overlay AND Quick Dock.
+     * Respects [preserveCollapsed] so Quick Dock taps in collapsed mode never pop open the big card.
+     */
+    private fun captureSingleCleanFrame(
+        preserveCollapsed: Boolean,
+        onCaptured: (CapturedFrame) -> Unit
+    ) {
         solveJob?.cancel()
         apiClient.cancelCurrent()
         streamBuffer.setLength(0)
         paneModelPicker.visibility = View.GONE
 
         val root = rootView ?: return
-        setCollapsed(false)
+        val dock = quickDockView
+        if (!preserveCollapsed) {
+            setCollapsed(false)
+        }
         updateBubble(BubbleMode.BUSY, "…")
 
-        // Step 1: Begin clean frame window & hide overlay
         captureManager.beginCleanCaptureWindow()
         root.visibility = View.INVISIBLE
+        if (dock != null && dock.visibility == View.VISIBLE) {
+            dock.visibility = View.INVISIBLE
+        }
 
-        // Step 2: Wait ~160ms for compositor to paint clean frame without overlay
         mainHandler.postDelayed({
-            captureManager.finishCaptureAsJpeg { jpegBytes ->
-                // Step 3: Immediately restore overlay
+            captureManager.finishCaptureFrame { frame ->
                 root.visibility = View.VISIBLE
-                if (jpegBytes == null || jpegBytes.isEmpty()) {
+                if (dock != null && prefs.showQuickDock) {
+                    dock.visibility = View.VISIBLE
+                }
+                if (frame == null || frame.jpegBytes.isEmpty()) {
                     showError(
                         "截屏失败（未获取到画面帧），请重试",
                         reauth = false,
                         canReturnResult = activeRequestIsFollowup && sessionTurns.isNotEmpty()
                     )
-                    return@finishCaptureAsJpeg
+                    return@finishCaptureFrame
                 }
-                onCaptured(jpegBytes)
+                onCaptured(frame)
             }
         }, 160L)
     }
 
+    // ==================== Scrolling / Multi-Page Capture Controller ====================
+
+    private fun startScrollCaptureFlow(
+        isFollowup: Boolean,
+        followupText: String?,
+        preserveCollapsed: Boolean
+    ) {
+        if (!captureManager.isActive) {
+            needsReauth = true
+            showError("录屏会话未就绪，请重新授权截屏权限", reauth = true, canReturnResult = false)
+            return
+        }
+        if (isScrollCapturing) {
+            abortScrollCapture(restoreOverlays = true)
+        }
+        hideTextFollowupInput()
+        solveJob?.cancel()
+        apiClient.cancelCurrent()
+        paneModelPicker.visibility = View.GONE
+
+        val effFollowup = isFollowup && !currentSessionId.isNullOrBlank()
+        isScrollCapturing = true
+        scrollCaptureRunId += 1
+        val runId = scrollCaptureRunId
+        scrollPages.clear()
+        scrollLastSignature = null
+        scrollIsFollowup = effFollowup
+        scrollFollowupText = followupText
+        scrollPreserveCollapsed = preserveCollapsed
+        scrollStopRequested = false
+        scrollMaxPagesCurrent = prefs.scrollMaxPages
+        scrollBusyFrame = false
+
+        val a11y = SnapQuizScrollService.instance
+        scrollAutoMode = (a11y != null)
+
+        // Hide main card & Quick Dock cleanly for unobstructed scrolling & capture
+        rootView?.visibility = View.INVISIBLE
+        quickDockView?.visibility = View.INVISIBLE
+        attachScrollCaptureBar(autoMode = scrollAutoMode)
+
+        if (scrollAutoMode) {
+            updateScrollBarText("准备自动滚屏 1/$scrollMaxPagesCurrent…")
+            runAutoScrollStep(runId)
+        } else {
+            Toast.makeText(
+                this,
+                "手动连截：下滑题目页点「+截一屏」，截完点「✓ 发送」（开启无障碍可自动滚屏）",
+                Toast.LENGTH_LONG
+            ).show()
+            captureManualScrollPage(runId)
+        }
+    }
+
+    private fun attachScrollCaptureBar(autoMode: Boolean) {
+        detachScrollCaptureBar()
+        val bar = LayoutInflater.from(this).inflate(R.layout.layout_scroll_capture_bar, null)
+        scrollBarView = bar
+        tvScrollBarStatus = bar.findViewById(R.id.tvScrollBarStatus)
+        btnScrollAddPage = bar.findViewById(R.id.btnScrollAddPage)
+        btnScrollFinish = bar.findViewById(R.id.btnScrollFinish)
+        val btnCancel = bar.findViewById<View>(R.id.btnScrollCancel)
+
+        if (autoMode) {
+            btnScrollAddPage?.visibility = View.GONE
+            btnScrollFinish?.text = "⏹ 停止并发送"
+        } else {
+            btnScrollAddPage?.visibility = View.VISIBLE
+            btnScrollFinish?.text = "✓ 发送"
+        }
+
+        val capturedRunId = scrollCaptureRunId
+        btnScrollAddPage?.setOnClickListener {
+            if (!scrollAutoMode && isScrollCapturing && !scrollBusyFrame) {
+                captureManualScrollPage(capturedRunId)
+            }
+        }
+        btnScrollFinish?.setOnClickListener {
+            if (!isScrollCapturing) return@setOnClickListener
+            if (scrollAutoMode) {
+                scrollStopRequested = true
+                updateScrollBarText("正在收尾发送…")
+                if (!scrollBusyFrame && scrollPages.isNotEmpty()) {
+                    finishScrollCaptureAndSend()
+                }
+            } else {
+                if (scrollPages.isNotEmpty()) {
+                    finishScrollCaptureAndSend()
+                } else {
+                    Toast.makeText(this, "请至少截取 1 页", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        btnCancel.setOnClickListener {
+            abortScrollCapture(restoreOverlays = true)
+        }
+
+        val dm = resources.displayMetrics
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = (72 * dm.density).toInt()
+        }
+        scrollBarParams = params
+        windowManager.addView(bar, params)
+    }
+
+    private fun detachScrollCaptureBar() {
+        scrollBarView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Throwable) {
+            }
+        }
+        scrollBarView = null
+        scrollBarParams = null
+        tvScrollBarStatus = null
+        btnScrollAddPage = null
+        btnScrollFinish = null
+    }
+
+    private fun updateScrollBarText(text: String) {
+        tvScrollBarStatus?.text = text
+    }
+
+    private fun runAutoScrollStep(runId: Int) {
+        if (!isScrollCapturing || runId != scrollCaptureRunId) return
+        if (scrollStopRequested) {
+            finishScrollCaptureAndSend()
+            return
+        }
+
+        scrollBusyFrame = true
+        scrollBarView?.visibility = View.INVISIBLE
+        captureManager.beginCleanCaptureWindow()
+
+        mainHandler.postDelayed({
+            if (!isScrollCapturing || runId != scrollCaptureRunId) return@postDelayed
+            captureManager.finishCaptureFrame(maxEdgePx = 1600, jpegQuality = 82) { frame ->
+                if (!isScrollCapturing || runId != scrollCaptureRunId) return@finishCaptureFrame
+                scrollBusyFrame = false
+
+                if (frame == null || frame.jpegBytes.isEmpty()) {
+                    if (scrollPages.isNotEmpty()) {
+                        finishScrollCaptureAndSend()
+                    } else {
+                        abortScrollCapture(restoreOverlays = true)
+                        showError(
+                            "滚屏截屏失败（未获取到画面帧），请重试",
+                            reauth = false,
+                            canReturnResult = scrollIsFollowup && sessionTurns.isNotEmpty()
+                        )
+                    }
+                    return@finishCaptureFrame
+                }
+
+                // Bottom-of-page duplicate detection
+                val prevSig = scrollLastSignature
+                if (prevSig != null && ScreenCaptureManager.isDuplicateFrame(prevSig, frame.centerSignature)) {
+                    Toast.makeText(
+                        this,
+                        "已到达页面底部，共截取 ${scrollPages.size} 页",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    finishScrollCaptureAndSend()
+                    return@finishCaptureFrame
+                }
+
+                scrollPages.add(frame.jpegBytes)
+                scrollLastSignature = frame.centerSignature
+                val count = scrollPages.size
+
+                if (scrollStopRequested || count >= scrollMaxPagesCurrent) {
+                    finishScrollCaptureAndSend()
+                    return@finishCaptureFrame
+                }
+
+                scrollBarView?.visibility = View.VISIBLE
+                updateScrollBarText("滚屏中 $count/$scrollMaxPagesCurrent 页")
+
+                val a11y = SnapQuizScrollService.instance
+                if (a11y == null) {
+                    finishScrollCaptureAndSend()
+                    return@finishCaptureFrame
+                }
+
+                a11y.performScrollDown { ok ->
+                    mainHandler.post {
+                        if (!isScrollCapturing || runId != scrollCaptureRunId) return@post
+                        if (!ok || scrollStopRequested) {
+                            finishScrollCaptureAndSend()
+                        } else {
+                            // Let page scrolling animation settle before capturing next frame
+                            mainHandler.postDelayed({
+                                runAutoScrollStep(runId)
+                            }, 460L)
+                        }
+                    }
+                }
+            }
+        }, 160L)
+    }
+
+    private fun captureManualScrollPage(runId: Int) {
+        if (!isScrollCapturing || runId != scrollCaptureRunId) return
+        scrollBusyFrame = true
+        scrollBarView?.visibility = View.INVISIBLE
+        captureManager.beginCleanCaptureWindow()
+
+        mainHandler.postDelayed({
+            if (!isScrollCapturing || runId != scrollCaptureRunId) return@postDelayed
+            captureManager.finishCaptureFrame(maxEdgePx = 1600, jpegQuality = 82) { frame ->
+                if (!isScrollCapturing || runId != scrollCaptureRunId) return@finishCaptureFrame
+                scrollBusyFrame = false
+                scrollBarView?.visibility = View.VISIBLE
+
+                if (frame == null || frame.jpegBytes.isEmpty()) {
+                    Toast.makeText(this, "抓帧失败，请再点一次「+截一屏」", Toast.LENGTH_SHORT).show()
+                    return@finishCaptureFrame
+                }
+
+                scrollPages.add(frame.jpegBytes)
+                scrollLastSignature = frame.centerSignature
+                val count = scrollPages.size
+                updateScrollBarText("已截 $count/$scrollMaxPagesCurrent 页")
+
+                if (count >= scrollMaxPagesCurrent) {
+                    Toast.makeText(this, "已截满 $count 页，开始发送", Toast.LENGTH_SHORT).show()
+                    finishScrollCaptureAndSend()
+                }
+            }
+        }, 160L)
+    }
+
+    private fun finishScrollCaptureAndSend() {
+        val pages = ArrayList(scrollPages)
+        val isFu = scrollIsFollowup
+        val fuText = scrollFollowupText
+        val preserveCollapsed = scrollPreserveCollapsed
+
+        abortScrollCapture(restoreOverlays = true)
+
+        if (pages.isEmpty()) {
+            return
+        }
+
+        val totalKb = pages.sumOf { it.size } / 1024
+        if (!isFu) {
+            val prevSessionId = currentSessionId
+            currentSessionId = null
+            currentQuestionText = ""
+            lastValidBubbleAnswer = null
+            sessionTurns.clear()
+
+            activeRequestIsFollowup = false
+            activeFollowupKindLabel = ""
+            activeFollowupUserText = ""
+            lastFailedFollowupText = null
+            lastFailedFollowupHadImage = true
+            lastFailedWasScroll = true
+
+            executeSolveRequest(
+                jpegPages = pages,
+                sessionId = null,
+                followupText = null,
+                closeSessionId = prevSessionId,
+                initialStatus = if (pages.size > 1) {
+                    "正在上传 ${pages.size} 页滚屏全图 ($totalKb KB)…"
+                } else {
+                    "正在上传截图 ($totalKb KB)…"
+                },
+                preserveCollapsed = preserveCollapsed
+            )
+        } else {
+            val sid = currentSessionId
+            if (sid.isNullOrBlank()) {
+                return
+            }
+            activeRequestIsFollowup = true
+            activeFollowupUserText = fuText.orEmpty()
+            activeFollowupKindLabel = when {
+                pages.size > 1 && !fuText.isNullOrBlank() -> "文字+滚屏追问(${pages.size}页)"
+                pages.size > 1 -> "滚屏补充(${pages.size}页)"
+                !fuText.isNullOrBlank() -> "截屏+文字追问"
+                else -> "截屏补充"
+            }
+            lastFailedFollowupText = fuText
+            lastFailedFollowupHadImage = true
+            lastFailedWasScroll = true
+
+            executeSolveRequest(
+                jpegPages = pages,
+                sessionId = sid,
+                followupText = fuText,
+                closeSessionId = null,
+                initialStatus = if (pages.size > 1) {
+                    "正在上传 ${pages.size} 页滚屏补充截图 ($totalKb KB)…"
+                } else {
+                    "正在上传补充截图 ($totalKb KB)…"
+                },
+                preserveCollapsed = preserveCollapsed
+            )
+        }
+    }
+
+    private fun abortScrollCapture(restoreOverlays: Boolean) {
+        isScrollCapturing = false
+        scrollCaptureRunId += 1
+        scrollStopRequested = false
+        scrollBusyFrame = false
+        scrollPages.clear()
+        scrollLastSignature = null
+        detachScrollCaptureBar()
+        if (restoreOverlays) {
+            rootView?.visibility = View.VISIBLE
+            quickDockView?.visibility = if (prefs.showQuickDock) View.VISIBLE else View.GONE
+        }
+    }
+
+    // ==================== Solve Request & State Rendering ====================
+
     private fun executeSolveRequest(
-        jpegBytes: ByteArray?,
+        jpegPages: List<ByteArray>,
         sessionId: String?,
         followupText: String?,
         closeSessionId: String?,
-        initialStatus: String
+        initialStatus: String,
+        preserveCollapsed: Boolean
     ) {
         solveJob?.cancel()
         apiClient.cancelCurrent()
         paneModelPicker.visibility = View.GONE
-        showAnalyzing(initialStatus)
+        showAnalyzing(initialStatus, preserveCollapsed = preserveCollapsed)
 
         val url = prefs.serverUrl
         val token = prefs.apiToken
@@ -841,7 +1440,7 @@ class FloatingQuizService : Service() {
                 model = model,
                 bridgeGroupId = bridgeGroup,
                 bridgeMode = bridgeMode,
-                jpegBytes = jpegBytes,
+                jpegPages = jpegPages,
                 sessionId = sessionId,
                 followupText = followupText,
                 closeSessionId = closeSessionId,
@@ -903,8 +1502,11 @@ class FloatingQuizService : Service() {
         paneError.visibility = View.GONE
     }
 
-    private fun showAnalyzing(initialStatus: String) {
+    private fun showAnalyzing(initialStatus: String, preserveCollapsed: Boolean) {
         hideTextFollowupInput()
+        if (!preserveCollapsed) {
+            setCollapsed(false)
+        }
         streamBuffer.setLength(0)
         updateBubble(BubbleMode.BUSY, "…")
         tvStageStatus.text = initialStatus
@@ -1071,8 +1673,15 @@ class FloatingQuizService : Service() {
 
     private fun setTemporarilyHiddenInternal(hidden: Boolean) {
         mainHandler.post {
-            val root = rootView ?: return@post
-            root.visibility = if (hidden) View.GONE else View.VISIBLE
+            if (isScrollCapturing) return@post
+            rootView?.visibility = if (hidden) View.GONE else View.VISIBLE
+            quickDockView?.visibility = if (hidden || !prefs.showQuickDock) View.GONE else View.VISIBLE
+        }
+    }
+
+    private fun refreshQuickDockInternal(show: Boolean) {
+        mainHandler.post {
+            updateQuickDockUi(show)
         }
     }
 
@@ -1089,12 +1698,20 @@ class FloatingQuizService : Service() {
                 apiClient.closeSession(url, token, sidToClose)
             }.start()
         }
+        abortScrollCapture(restoreOverlays = false)
         hideTextFollowupInput()
         solveJob?.cancel()
         apiClient.cancelCurrent()
         serviceScope.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         captureManager.destroy()
+        quickDockView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Throwable) {
+            }
+        }
+        quickDockView = null
         rootView?.let {
             try {
                 windowManager.removeView(it)
@@ -1124,6 +1741,10 @@ class FloatingQuizService : Service() {
 
         fun setOverlayTemporarilyHidden(hidden: Boolean) {
             activeInstance?.setTemporarilyHiddenInternal(hidden)
+        }
+
+        fun refreshQuickDockVisibility(show: Boolean) {
+            activeInstance?.refreshQuickDockInternal(show)
         }
 
         private val PREFIX_STRIP_RE = Regex("^(?:答案|正确答案|最终答案|选|选择|选项)\\s*[:：为是]?\\s*")

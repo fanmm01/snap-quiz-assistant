@@ -433,18 +433,20 @@ class AgyQuizRunner:
         model: str,
         prompt_text: str,
         image_bytes: Optional[bytes] = None,
+        images: Optional[List[bytes]] = None,
         native_session_id: Optional[str] = None,
         work_dir: Optional[str] = None,
         allow_tools: bool = True,
         keep_session_open: bool = True,
     ) -> AsyncIterator[Dict[str, Any]]:
-        """Execute one turn (initial screenshot or follow-up) on the persistent agy acp server."""
-        b64_image: Optional[str] = None
-        mime: Optional[str] = None
-        if image_bytes is not None:
-            ext = detect_image_ext(image_bytes)
+        """Execute one turn (initial screenshot(s) or follow-up) on the persistent agy acp server."""
+        raw_images: List[bytes] = list(images) if images is not None else ([image_bytes] if image_bytes else [])
+        image_blocks: List[Dict[str, Any]] = []
+        for raw_img in raw_images:
+            ext = detect_image_ext(raw_img)
             mime = image_mime_type(ext)
-            b64_image = base64.b64encode(image_bytes).decode("ascii")
+            b64 = base64.b64encode(raw_img).decode("ascii")
+            image_blocks.append({"type": "image", "data": b64, "mimeType": mime})
 
         eff_allow_tools = bool(allow_tools) and (self.cfg.tool_policy == "sandboxed")
         short_label = self.cfg.model_short_label(model)
@@ -502,7 +504,13 @@ class AgyQuizRunner:
 
                     await self._rpc("session/set_model", {"sessionId": sid, "modelId": model})
 
-                    if b64_image:
+                    if len(image_blocks) > 1:
+                        yield {
+                            "type": "status",
+                            "stage": "reading_image",
+                            "message": f"{short_label} 正在识别 {len(image_blocks)} 页连续截图并思考…",
+                        }
+                    elif len(image_blocks) == 1:
                         yield {
                             "type": "status",
                             "stage": "reading_image",
@@ -516,8 +524,7 @@ class AgyQuizRunner:
                         }
 
                     prompt_blocks: List[Dict[str, Any]] = [{"type": "text", "text": prompt_text}]
-                    if b64_image and mime:
-                        prompt_blocks.append({"type": "image", "data": b64_image, "mimeType": mime})
+                    prompt_blocks.extend(image_blocks)
 
                     self.seq += 1
                     prompt_req_id = self.seq

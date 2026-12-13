@@ -168,11 +168,18 @@ def tool_boundary_instructions(allow_tools: bool) -> str:
     )
 
 
-def answer_instructions(extra_prompt: str = "", allow_tools: bool = True) -> str:
+def answer_instructions(extra_prompt: str = "", allow_tools: bool = True, image_count: int = 1) -> str:
     extra_block = extra_instructions(extra_prompt)
+    multi_page_note = ""
+    if image_count > 1:
+        multi_page_note = (
+            f"\n[连续滚屏多页截图说明]\n"
+            f"本次共附带 {image_count} 张按从上到下顺序连续滚动截取的页面图片（相邻页之间可能存在少量首尾重叠区域以及重复的顶部/底部栏）。"
+            "请自动去重合并，将全部页面还原为同一道完整题目后再作答。\n"
+        )
     return (
         "你的回答既会实时显示在手机悬浮窗中，也会自动归档保存到用户的 logai Bridge 题库文件。\n"
-        f"{tool_boundary_instructions(allow_tools)}\n"
+        f"{tool_boundary_instructions(allow_tools)}{multi_page_note}\n"
         "请完成以下两件事：\n"
         "1. 准确识别并完整抄录截图中的核心题目（忽略手机顶部状态栏、底部导航栏、无关App按钮或装饰）。\n"
         "2. 仔细演算/推理并给出准确答案和清晰解析。\n\n"
@@ -190,24 +197,38 @@ def answer_instructions(extra_prompt: str = "", allow_tools: bool = True) -> str
 
 def followup_instructions(
     *,
-    has_image: bool,
+    has_image: bool = False,
+    image_count: int = 0,
     followup_text: str = "",
     allow_tools: bool = True,
     context_prefix: str = "",
 ) -> str:
+    eff_count = image_count if image_count > 0 else (1 if has_image else 0)
     clean_text = (followup_text or "").strip()[:2000]
     parts: List[str] = []
     if context_prefix:
         parts.append(context_prefix.strip())
     parts.append(tool_boundary_instructions(allow_tools).strip())
 
-    if has_image and clean_text:
+    if eff_count > 1 and clean_text:
+        parts.append(
+            "[滚屏多页截屏 + 文字追问]\n"
+            f"用户针对当前题目按从上到下顺序连续滚动补充了 {eff_count} 张新截图（相邻页可能有少量重叠），并追问：\n{clean_text}\n\n"
+            "请合并全部补充截图与前文题目，结合用户的文字追问直接给出清晰解答。"
+        )
+    elif eff_count > 1:
+        parts.append(
+            "[滚屏多页补充追问]\n"
+            f"用户针对当前题目按从上到下顺序连续滚动补充了 {eff_count} 张新截图（可能是完整长题干、全部选项、代码片段或图表细节，相邻页可能有少量重叠）。\n"
+            "请自动去重合并这几张补充截图与前文题目，重新核对并给出准确解答；若最终结论有更新，请明确写出更新后的最终答案。"
+        )
+    elif eff_count == 1 and clean_text:
         parts.append(
             "[截屏 + 文字追问]\n"
             f"用户针对当前题目补充了一张新截图，并追问：\n{clean_text}\n\n"
             "请结合前文题目、补充截图与用户的文字追问直接给出清晰解答。"
         )
-    elif has_image:
+    elif eff_count == 1:
         parts.append(
             "[截屏补充追问]\n"
             "用户针对当前题目补充了一张新截图（可能是长题干的后半部分、完整选项、代码片段、图表细节或额外条件）。\n"

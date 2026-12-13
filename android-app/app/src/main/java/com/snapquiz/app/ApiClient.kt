@@ -189,6 +189,7 @@ class ApiClient {
         bridgeGroupId: String,
         bridgeMode: String,
         jpegBytes: ByteArray? = null,
+        jpegPages: List<ByteArray> = emptyList(),
         sessionId: String? = null,
         followupText: String? = null,
         closeSessionId: String? = null,
@@ -196,6 +197,12 @@ class ApiClient {
         listener: SolveStreamListener
     ) {
         cancelCurrent()
+
+        val pages = when {
+            jpegPages.isNotEmpty() -> jpegPages
+            jpegBytes != null && jpegBytes.isNotEmpty() -> listOf(jpegBytes)
+            else -> emptyList()
+        }
 
         val base = serverUrl.trim().trimEnd('/')
         val boundary = "----SnapQuizApp" + UUID.randomUUID().toString().replace("-", "")
@@ -219,9 +226,8 @@ class ApiClient {
             boundary = boundary,
             fields = fields,
             fileField = "image",
-            fileName = "screenshot.jpg",
             mimeType = "image/jpeg",
-            fileBytes = jpegBytes
+            files = pages
         )
 
         var conn: HttpURLConnection? = null
@@ -242,11 +248,16 @@ class ApiClient {
             }
             activeConnection.set(conn)
 
+            val totalKb = pages.sumOf { it.size } / 1024
             val uploadMsg = when {
-                jpegBytes != null && !sessionId.isNullOrBlank() ->
-                    "正在上传补充截图 (${jpegBytes.size / 1024} KB)…"
-                jpegBytes != null ->
-                    "正在上传截图 (${jpegBytes.size / 1024} KB)…"
+                pages.size > 1 && !sessionId.isNullOrBlank() ->
+                    "正在上传 ${pages.size} 页滚屏补充截图 (${totalKb} KB)…"
+                pages.size > 1 ->
+                    "正在上传 ${pages.size} 页滚屏全图 (${totalKb} KB)…"
+                pages.size == 1 && !sessionId.isNullOrBlank() ->
+                    "正在上传补充截图 (${totalKb} KB)…"
+                pages.size == 1 ->
+                    "正在上传截图 (${totalKb} KB)…"
                 else ->
                     "正在发送文字追问…"
             }
@@ -358,11 +369,11 @@ class ApiClient {
         boundary: String,
         fields: Map<String, String>,
         fileField: String,
-        fileName: String,
         mimeType: String,
-        fileBytes: ByteArray?
+        files: List<ByteArray>
     ): ByteArray {
-        val out = ByteArrayOutputStream((fileBytes?.size ?: 0) + 1024)
+        val totalFileBytes = files.sumOf { it.size }
+        val out = ByteArrayOutputStream(totalFileBytes + 1024 + files.size * 128)
         val crlf = "\r\n".toByteArray(StandardCharsets.UTF_8)
 
         for ((k, v) in fields) {
@@ -372,15 +383,18 @@ class ApiClient {
             out.write(crlf)
         }
 
-        if (fileBytes != null && fileBytes.isNotEmpty()) {
-            out.write("--$boundary\r\n".toByteArray(StandardCharsets.UTF_8))
-            out.write(
-                "Content-Disposition: form-data; name=\"$fileField\"; filename=\"$fileName\"\r\n"
-                    .toByteArray(StandardCharsets.UTF_8)
-            )
-            out.write("Content-Type: $mimeType\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
-            out.write(fileBytes)
-            out.write(crlf)
+        files.forEachIndexed { index, fileBytes ->
+            if (fileBytes.isNotEmpty()) {
+                val fileName = if (files.size == 1) "screenshot.jpg" else "page_${index + 1}.jpg"
+                out.write("--$boundary\r\n".toByteArray(StandardCharsets.UTF_8))
+                out.write(
+                    "Content-Disposition: form-data; name=\"$fileField\"; filename=\"$fileName\"\r\n"
+                        .toByteArray(StandardCharsets.UTF_8)
+                )
+                out.write("Content-Type: $mimeType\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+                out.write(fileBytes)
+                out.write(crlf)
+            }
         }
         out.write("--$boundary--\r\n".toByteArray(StandardCharsets.UTF_8))
         return out.toByteArray()

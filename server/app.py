@@ -9,7 +9,7 @@ import logging
 import os
 import re
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from aiohttp import web
 
@@ -55,10 +55,11 @@ async def handle_health(request: web.Request) -> web.Response:
         {
             "status": "ok",
             "service": "snap-quiz-server",
-            "version": "1.3.0",
+            "version": "1.3.1",
             "default_model": cfg.default_model,
             "allowed_models": list(cfg.allowed_models),
             "tool_policy": cfg.tool_policy,
+            "max_images_per_turn": cfg.max_images_per_turn,
             "worker": runner.warm_status(),
             "workers": runner.workers(),
         }
@@ -193,7 +194,8 @@ async def _parse_solve_multipart(
     request: web.Request,
     cfg: ServerConfig,
 ) -> Dict[str, Any]:
-    image_bytes: Optional[bytes] = None
+    images: List[bytes] = []
+    total_img_bytes = 0
     model = cfg.default_model
     extra_prompt = ""
     session_id = ""
@@ -244,7 +246,18 @@ async def _parse_solve_multipart(
             if part is None:
                 break
             name = part.name or ""
-            if name == "image":
+            if name in ("image", "images"):
+                if len(images) >= cfg.max_images_per_turn:
+                    raise web.HTTPBadRequest(
+                        text=json.dumps(
+                            {
+                                "status": "error",
+                                "error": f"单轮最多上传 {cfg.max_images_per_turn} 张连续截图",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        content_type="application/json",
+                    )
                 buf = bytearray()
                 while True:
                     chunk = await part.read_chunk(65536)
@@ -258,14 +271,29 @@ async def _parse_solve_multipart(
                             text=json.dumps(
                                 {
                                     "status": "error",
-                                    "error": f"图片超过上限 ({cfg.max_image_bytes // (1024 * 1024)} MB)",
+                                    "error": f"单张图片超过上限 ({cfg.max_image_bytes // (1024 * 1024)} MB)",
+                                },
+                                ensure_ascii=False,
+                            ),
+                            content_type="application/json",
+                        )
+                    if total_img_bytes + len(buf) > cfg.max_total_image_bytes:
+                        raise web.HTTPRequestEntityTooLarge(
+                            max_size=cfg.max_total_image_bytes,
+                            actual_size=total_img_bytes + len(buf),
+                            text=json.dumps(
+                                {
+                                    "status": "error",
+                                    "error": f"多张图片总大小超过上限 ({cfg.max_total_image_bytes // (1024 * 1024)} MB)",
                                 },
                                 ensure_ascii=False,
                             ),
                             content_type="application/json",
                         )
                 if buf:
-                    image_bytes = bytes(buf)
+                    raw = bytes(buf)
+                    images.append(raw)
+                    total_img_bytes += len(raw)
             elif name in (
                 "model",
                 "extra_prompt",
@@ -303,7 +331,7 @@ async def _parse_solve_multipart(
             content_type="application/json",
         )
 
-    if not image_bytes and not (session_id and followup_text):
+    if not images and not (session_id and followup_text):
         raise web.HTTPBadRequest(
             text=json.dumps(
                 {"status": "error", "error": "缺少 image 文件字段或追问文字内容"},
@@ -325,9 +353,9 @@ async def _parse_solve_multipart(
             content_type="application/json",
         )
 
-    if image_bytes:
+    for raw_img in images:
         try:
-            detect_image_ext(image_bytes)
+            detect_image_ext(raw_img)
         except QuizError as exc:
             raise web.HTTPBadRequest(
                 text=json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False),
@@ -335,7 +363,8 @@ async def _parse_solve_multipart(
             ) from exc
 
     return {
-        "image_bytes": image_bytes,
+        "image_bytes": images[0] if images else None,
+        "images": images,
         "model": model,
         "extra_prompt": extra_prompt,
         "session_id": session_id,
@@ -415,11 +444,13 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
     runner: QuizRunner = request.app["runner"]
     archiver: BridgeArchiver = request.app["archiver"]
 
+    total_bytes = sum(len(b) for b in parsed["images"])
     logger.info(
-        "solve start remote=%s model=%s bytes=%d followup=%s sid=%s tools=%s stream=%s",
+        "solve start remote=%s model=%s imgs=%d bytes=%d followup=%s sid=%s tools=%s stream=%s",
         request.remote,
         parsed["model"],
-        len(parsed["image_bytes"]) if parsed["image_bytes"] else 0,
+        len(parsed["images"]),
+        total_bytes,
         bool(parsed["session_id"]),
         parsed["session_id"][:8] if parsed["session_id"] else "-",
         parsed["allow_tools"],
@@ -431,6 +462,7 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
         try:
             async for ev in runner.solve_stream(
                 image_bytes=parsed["image_bytes"],
+                images=parsed["images"],
                 model=parsed["model"],
                 extra_prompt=parsed["extra_prompt"],
                 session_id=parsed["session_id"],
@@ -478,6 +510,7 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
 
     stream_gen = runner.solve_stream(
         image_bytes=parsed["image_bytes"],
+        images=parsed["images"],
         model=parsed["model"],
         extra_prompt=parsed["extra_prompt"],
         session_id=parsed["session_id"],
@@ -556,7 +589,7 @@ async def _on_cleanup(app: web.Application) -> None:
 def create_app(cfg: Optional[ServerConfig] = None) -> web.Application:
     cfg = cfg or load_config()
     os.makedirs(cfg.updates_dir, exist_ok=True)
-    app = web.Application(client_max_size=cfg.max_image_bytes + 1024 * 1024)
+    app = web.Application(client_max_size=cfg.max_total_image_bytes + 2 * 1024 * 1024)
     app["cfg"] = cfg
     app["runner"] = QuizRunner(cfg)
     app["archiver"] = BridgeArchiver(cfg)
