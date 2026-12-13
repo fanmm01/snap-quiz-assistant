@@ -23,6 +23,7 @@ from quiz_common import (
     answer_instructions,
     detect_image_ext,
     image_mime_type,
+    parse_auto_click_block,
     parse_quiz_sections,
     tool_boundary_instructions,
 )
@@ -449,7 +450,8 @@ class CodexQuizRunner:
                 elif success:
                     self._schedule_idle()
 
-            question, answer, explanation = parse_quiz_sections(raw)
+            clean_raw, auto_click_plan = parse_auto_click_block(raw)
+            question, answer, explanation = parse_quiz_sections(clean_raw)
             usage = {
                 "input_tokens": tokens.get("inputTokens", 0),
                 "output_tokens": tokens.get("outputTokens", 0),
@@ -463,7 +465,8 @@ class CodexQuizRunner:
                 "question": question,
                 "answer": answer,
                 "explanation": explanation,
-                "raw_text": raw,
+                "raw_text": clean_raw,
+                "auto_click": auto_click_plan,
                 "duration_seconds": round(time.monotonic() - started, 2),
                 "usage": usage,
                 "warm_hit": warm,

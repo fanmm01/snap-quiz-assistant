@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/autoPilotBarRoot"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:background="@drawable/bg_card"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingHorizontal="10dp"
+    android:paddingVertical="6dp">
+
+    <TextView
+        android:id="@+id/tvAutoPilotStatus"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:maxWidth="185dp"
+        android:ellipsize="end"
+        android:singleLine="true"
+        android:text="🤖 全自动 · 准备中…"
+        android:textColor="#38BDF8"
+        android:textSize="11.5sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/btnAutoPauseResume"
+        android:layout_width="wrap_content"
+        android:layout_height="28dp"
+        android:layout_marginStart="8dp"
+        android:background="@drawable/bg_btn_secondary"
+        android:gravity="center"
+        android:paddingHorizontal="9dp"
+        android:text="⏸ 暂停"
+        android:textColor="#F8FAFC"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/btnAutoStop"
+        android:layout_width="wrap_content"
+        android:layout_height="28dp"
+        android:layout_marginStart="6dp"
+        android:background="@drawable/bg_btn_danger"
+        android:gravity="center"
+        android:paddingHorizontal="9dp"
+        android:text="⏹ 停止"
+        android:textColor="#FEE2E2"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+</LinearLayout>

@@ -55,7 +55,7 @@ async def handle_health(request: web.Request) -> web.Response:
         {
             "status": "ok",
             "service": "snap-quiz-server",
-            "version": "1.3.1",
+            "version": "1.4.0",
             "default_model": cfg.default_model,
             "allowed_models": list(cfg.allowed_models),
             "tool_policy": cfg.tool_policy,
@@ -202,13 +202,16 @@ async def _parse_solve_multipart(
     followup_text = ""
     close_session_id = ""
     allow_tools: Optional[bool] = None
+    auto_click = False
+    screen_width = 0
+    screen_height = 0
     bridge_group_id = cfg.default_bridge_group_id
     bridge_mode = cfg.default_bridge_mode
     stream = True
 
     def _apply_field(name: str, val: str) -> None:
         nonlocal model, extra_prompt, session_id, followup_text, close_session_id
-        nonlocal allow_tools, bridge_group_id, bridge_mode, stream
+        nonlocal allow_tools, auto_click, screen_width, screen_height, bridge_group_id, bridge_mode, stream
         if name == "model":
             if val.strip():
                 model = val.strip()
@@ -226,6 +229,16 @@ async def _parse_solve_multipart(
                 allow_tools = True
             elif low in ("0", "false", "no"):
                 allow_tools = False
+        elif name == "auto_click":
+            auto_click = val.strip().lower() in ("1", "true", "yes")
+        elif name == "screen_width":
+            v = val.strip()
+            if v.isdigit():
+                screen_width = int(v)
+        elif name == "screen_height":
+            v = val.strip()
+            if v.isdigit():
+                screen_height = int(v)
         elif name == "bridge_group_id":
             v = val.strip()
             if v.isdigit() and int(v) > 0:
@@ -301,6 +314,9 @@ async def _parse_solve_multipart(
                 "followup_text",
                 "close_session_id",
                 "allow_tools",
+                "auto_click",
+                "screen_width",
+                "screen_height",
                 "bridge_group_id",
                 "bridge_mode",
                 "stream",
@@ -371,6 +387,9 @@ async def _parse_solve_multipart(
         "followup_text": followup_text,
         "close_session_id": close_session_id,
         "allow_tools": allow_tools,
+        "auto_click": auto_click,
+        "screen_width": screen_width,
+        "screen_height": screen_height,
         "bridge_group_id": bridge_group_id,
         "bridge_mode": bridge_mode,
         "stream": stream,
@@ -430,6 +449,7 @@ def _build_result_payload(final_res: Dict[str, Any], bridge_info: Dict[str, Any]
         "is_followup": bool(final_res.get("is_followup", False)),
         "turn_index": int(final_res.get("turn_index", 1)),
         "tool_calls_used": int(final_res.get("tool_calls_used", 0)),
+        "auto_click": final_res.get("auto_click"),
         "usage": final_res["usage"],
         "bridge": bridge_info,
     }
@@ -469,6 +489,9 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
                 followup_text=parsed["followup_text"],
                 close_session_id=parsed["close_session_id"],
                 allow_tools=parsed["allow_tools"],
+                auto_click=parsed["auto_click"],
+                screen_width=parsed["screen_width"],
+                screen_height=parsed["screen_height"],
             ):
                 if ev["type"] == "result":
                     final_res = ev
@@ -517,6 +540,9 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
         followup_text=parsed["followup_text"],
         close_session_id=parsed["close_session_id"],
         allow_tools=parsed["allow_tools"],
+        auto_click=parsed["auto_click"],
+        screen_width=parsed["screen_width"],
+        screen_height=parsed["screen_height"],
     )
     try:
         final_res = None

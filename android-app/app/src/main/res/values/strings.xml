@@ -3,6 +3,6 @@
     <string name="app_name">SnapQuiz 悬浮答题</string>
     <string name="notif_channel_name">悬浮窗答题服务</string>
     <string name="notif_title">SnapQuiz 悬浮答题运行中</string>
-    <string name="notif_text">点击悬浮窗或快捷副键开始截屏答题（支持滚屏全图与追问）</string>
-    <string name="accessibility_scroll_desc">仅用于在您点击「滚屏截全图」时向下滑动题目页面，不读取任何屏幕文字、输入或隐私内容。</string>
+    <string name="notif_text">点击悬浮窗或快捷副键开始截屏答题（支持全自动、滚屏全图与追问）</string>
+    <string name="accessibility_scroll_desc">仅用于在您点击「滚屏截全图」或开启「全自动模式」时执行滑动与点击手势，不读取任何屏幕文字、输入或隐私内容。</string>
 </resources>

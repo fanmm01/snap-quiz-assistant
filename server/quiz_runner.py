@@ -170,6 +170,9 @@ class QuizRunner:
         followup_text: str = "",
         close_session_id: str = "",
         allow_tools: Optional[bool] = None,
+        auto_click: bool = False,
+        screen_width: int = 0,
+        screen_height: int = 0,
     ) -> AsyncIterator[Dict[str, Any]]:
         target_engine_name = self.engine_name(model)
         target_engine = self._engine_by_name(target_engine_name)
@@ -197,6 +200,9 @@ class QuizRunner:
                 extra_prompt,
                 allow_tools=eff_allow_tools,
                 image_count=len(eff_images),
+                auto_click=auto_click,
+                screen_w=screen_width,
+                screen_h=screen_height,
             )
             final_res: Optional[Dict[str, Any]] = None
             async for ev in target_engine.solve_turn_stream(

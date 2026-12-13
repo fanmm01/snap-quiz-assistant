@@ -36,6 +36,16 @@
             android:taskAffinity="com.snapquiz.app.overlay"
             android:theme="@style/Theme.SnapQuiz.TranslucentSheet" />
 
+        <activity
+            android:name=".ProviderManagerActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".HistoryActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".FloatingQuizService"
             android:enabled="true"

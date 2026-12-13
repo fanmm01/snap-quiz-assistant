@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 
@@ -30,6 +31,11 @@ _SAFE_PROXY_ENV_KEYS = (
 
 _SECTION_RE = re.compile(
     r"(?:^|\n)\s*(?:#{1,3}\s*)?(?:\*{1,2})?【\s*(题目|答案|解析)\s*】(?:\*{1,2})?\s*[:：]?\s*",
+    re.MULTILINE,
+)
+
+_AUTO_CLICK_SECTION_RE = re.compile(
+    r"(?:^|\n)\s*(?:#{1,3}\s*)?(?:\*{1,2})?【\s*自动点击\s*】(?:\*{1,2})?\s*[:：]?\s*",
     re.MULTILINE,
 )
 
@@ -168,7 +174,118 @@ def tool_boundary_instructions(allow_tools: bool) -> str:
     )
 
 
-def answer_instructions(extra_prompt: str = "", allow_tools: bool = True, image_count: int = 1) -> str:
+def _normalize_tap_target(obj: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(obj, dict):
+        return None
+    try:
+        x = float(obj["x"])
+        y = float(obj["y"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if x < 0 or y < 0:
+        return None
+    return {
+        "label": str(obj.get("label") or "").strip()[:32],
+        "x": round(x, 1),
+        "y": round(y, 1),
+    }
+
+
+def _normalize_auto_click_dict(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not isinstance(data, dict):
+        return None
+    coord_space = str(data.get("coord_space") or "norm_1000").strip().lower()
+    if coord_space not in ("norm_1000", "pixel"):
+        coord_space = "norm_1000"
+    raw_opts = data.get("options")
+    options: List[Dict[str, Any]] = []
+    if isinstance(raw_opts, list):
+        for item in raw_opts[:12]:
+            t = _normalize_tap_target(item)
+            if t is not None:
+                options.append(t)
+    confirm_btn = _normalize_tap_target(data.get("confirm_button"))
+    next_btn = _normalize_tap_target(data.get("next_button"))
+    can_continue = bool(data.get("can_continue", bool(options)))
+    note = str(data.get("note") or "").strip()[:200]
+    return {
+        "coord_space": coord_space,
+        "options": options,
+        "confirm_button": confirm_btn,
+        "next_button": next_btn,
+        "can_continue": can_continue,
+        "note": note,
+    }
+
+
+def _extract_json_object(fragment: str) -> Optional[Dict[str, Any]]:
+    s = (fragment or "").strip()
+    if not s:
+        return None
+    # Strip optional markdown code fences
+    s = re.sub(r"^```(?:json)?\s*", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s*```$", "", s)
+    start = s.find("{")
+    end = s.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        obj = json.loads(s[start : end + 1])
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def parse_auto_click_block(raw_text: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Extract and strip optional 【自动点击】 JSON block from model output."""
+    text = (raw_text or "").strip()
+    if not text:
+        return "", None
+
+    m = _AUTO_CLICK_SECTION_RE.search(text)
+    if m:
+        before = text[: m.start()].rstrip()
+        after = text[m.end() :].strip()
+        obj = _extract_json_object(after)
+        return before, (_normalize_auto_click_dict(obj) if obj else None)
+
+    # Fallback: trailing bare/fenced JSON containing "coord_space" and "options"
+    tail_idx = text.rfind("{")
+    if tail_idx >= 0 and '"coord_space"' in text[tail_idx:]:
+        candidate = text[tail_idx:]
+        obj = _extract_json_object(candidate)
+        if obj and ("options" in obj or "next_button" in obj):
+            cleaned = text[:tail_idx].rstrip()
+            cleaned = re.sub(r"```(?:json)?\s*$", "", cleaned, flags=re.IGNORECASE).rstrip()
+            return cleaned, _normalize_auto_click_dict(obj)
+
+    return text, None
+
+
+def auto_click_instructions(screen_w: int = 0, screen_h: int = 0) -> str:
+    dim_hint = f"（当前手机物理分辨率约 {screen_w}×{screen_h}，请统一输出相对整张截屏宽高的千分比坐标）" if (screen_w > 0 and screen_h > 0) else ""
+    return (
+        "\n【全自动模式附加输出要求】\n"
+        f"请务必在【解析】结束之后，再额外追加第四段【自动点击】{dim_hint}，仅输出一个合法 JSON 对象，格式严格如下：\n"
+        "【自动点击】\n"
+        '{"coord_space":"norm_1000","options":[{"label":"B","x":500,"y":381}],"confirm_button":null,"next_button":{"label":"下一题","x":743,"y":894},"can_continue":true,"note":""}\n'
+        "字段规则：\n"
+        "- coord_space 固定填 \"norm_1000\"：x 为目标中心相对整张图片左边缘的千分比（0=最左，1000=最右），y 为相对顶边缘的千分比（0=最顶，1000=最底）；请精准定位到选项文字/选项卡片与按钮的正中心。\n"
+        "- options：按点击次序给出所有需要点击的正确选项（单选 1 项，多选按顺序给全部正确项，判断题给对应对/错按钮）；若非点选题或未识别到有效题目请填空数组 [] 并将 can_continue 设为 false。\n"
+        "- confirm_button：若页面上存在需在选完选项后点击的独立「确定/提交/确认」按钮，请填 {\"label\":\"...\",\"x\":...,\"y\":...}，否则填 null。\n"
+        "- next_button：页面上「下一题 / Next」按钮中心坐标；若当前为最后一题或无下一题按钮请填 null。\n"
+        "- can_continue：成功识别有效可点击题目为 true，否则为 false。\n"
+    )
+
+
+def answer_instructions(
+    extra_prompt: str = "",
+    allow_tools: bool = True,
+    image_count: int = 1,
+    auto_click: bool = False,
+    screen_w: int = 0,
+    screen_h: int = 0,
+) -> str:
     extra_block = extra_instructions(extra_prompt)
     multi_page_note = ""
     if image_count > 1:
@@ -177,6 +294,7 @@ def answer_instructions(extra_prompt: str = "", allow_tools: bool = True, image_
             f"本次共附带 {image_count} 张按从上到下顺序连续滚动截取的页面图片（相邻页之间可能存在少量首尾重叠区域以及重复的顶部/底部栏）。"
             "请自动去重合并，将全部页面还原为同一道完整题目后再作答。\n"
         )
+    auto_block = auto_click_instructions(screen_w, screen_h) if auto_click else ""
     return (
         "你的回答既会实时显示在手机悬浮窗中，也会自动归档保存到用户的 logai Bridge 题库文件。\n"
         f"{tool_boundary_instructions(allow_tools)}{multi_page_note}\n"
@@ -191,7 +309,7 @@ def answer_instructions(extra_prompt: str = "", allow_tools: bool = True, image_
         "【解析】\n"
         "给出简明、逻辑严密的推导过程；数学/物理符号请优先使用手机易读的纯文本 Unicode 写法（如 x²、√2、π、≤、≥、≠、→、×、÷、a/b），避免复杂原始 LaTeX 语法；选择题可简述排除项理由。\n\n"
         "如果截图中没有题目、画面全黑（如受保护界面）或模糊无法辨认，请在【题目】中说明画面情况，在【答案】中写“未识别到有效题目”，并在【解析】中说明原因。\n"
-        f"{extra_block}\n"
+        f"{auto_block}{extra_block}\n"
     )
 
 

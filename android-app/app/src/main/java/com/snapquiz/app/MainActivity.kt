@@ -43,9 +43,15 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var prefs: Prefs
     private val apiClient = ApiClient()
+    private val directClient = DirectApiClient()
+    private lateinit var historyStore: QuizHistoryStore
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private lateinit var tvVersionPill: TextView
+    private lateinit var btnOpenHistoryMain: Button
+    private lateinit var tvActiveProviderBanner: TextView
+    private lateinit var boxSelfHostedInputs: View
+    private lateinit var tvCustomProviderHint: TextView
     private lateinit var etServerUrl: EditText
     private lateinit var etApiToken: EditText
     private lateinit var spModel: Spinner
@@ -53,6 +59,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cbShowQuickDock: CheckBox
     private lateinit var tvScrollMaxPages: TextView
     private lateinit var tvConnStatus: TextView
+    private lateinit var tvOptMin: TextView
+    private lateinit var tvOptMax: TextView
+    private lateinit var tvNextMin: TextView
+    private lateinit var tvNextMax: TextView
+    private lateinit var tvSettleMin: TextView
+    private lateinit var tvSettleMax: TextView
+    private lateinit var tvAutoMaxQ: TextView
     private lateinit var etBridgeGroup: EditText
     private lateinit var rgBridgeMode: RadioGroup
     private lateinit var rbModeAppend: RadioButton
@@ -107,8 +120,13 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         prefs = Prefs(this)
+        historyStore = QuizHistoryStore(this)
 
         tvVersionPill = findViewById(R.id.tvVersionPill)
+        btnOpenHistoryMain = findViewById(R.id.btnOpenHistoryMain)
+        tvActiveProviderBanner = findViewById(R.id.tvActiveProviderBanner)
+        boxSelfHostedInputs = findViewById(R.id.boxSelfHostedInputs)
+        tvCustomProviderHint = findViewById(R.id.tvCustomProviderHint)
         etServerUrl = findViewById(R.id.etServerUrl)
         etApiToken = findViewById(R.id.etApiToken)
         spModel = findViewById(R.id.spModel)
@@ -116,6 +134,13 @@ class MainActivity : AppCompatActivity() {
         cbShowQuickDock = findViewById(R.id.cbShowQuickDock)
         tvScrollMaxPages = findViewById(R.id.tvScrollMaxPages)
         tvConnStatus = findViewById(R.id.tvConnStatus)
+        tvOptMin = findViewById(R.id.tvOptMin)
+        tvOptMax = findViewById(R.id.tvOptMax)
+        tvNextMin = findViewById(R.id.tvNextMin)
+        tvNextMax = findViewById(R.id.tvNextMax)
+        tvSettleMin = findViewById(R.id.tvSettleMin)
+        tvSettleMax = findViewById(R.id.tvSettleMax)
+        tvAutoMaxQ = findViewById(R.id.tvAutoMaxQ)
         etBridgeGroup = findViewById(R.id.etBridgeGroup)
         rgBridgeMode = findViewById(R.id.rgBridgeMode)
         rbModeAppend = findViewById(R.id.rbModeAppend)
@@ -155,6 +180,17 @@ class MainActivity : AppCompatActivity() {
             prefs.scrollMaxPages = next
             tvScrollMaxPages.text = "$next 页"
         }
+
+        findViewById<Button>(R.id.btnManageProviders).setOnClickListener {
+            saveInputs()
+            startActivity(Intent(this, ProviderManagerActivity::class.java))
+        }
+        btnOpenHistoryMain.setOnClickListener {
+            startActivity(Intent(this, HistoryActivity::class.java))
+        }
+
+        setupAutoDelayControls()
+
         if (prefs.bridgeMode == "new") {
             rbModeNew.isChecked = true
         } else {
@@ -219,8 +255,9 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermissionState()
-        // Reflect any model changes made inside the floating window
-        bindModelSpinner(prefs.getModels(), prefs.modelId)
+        refreshProviderUi()
+        refreshAutoDelayLabels()
+        btnOpenHistoryMain.text = "📚 历史记录 (${historyStore.count()})"
     }
 
     override fun onPause() {
@@ -229,8 +266,95 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        historyStore.close()
         uiScope.cancel()
         super.onDestroy()
+    }
+
+    private fun refreshProviderUi() {
+        val custom = prefs.getActiveCustomProvider()
+        if (custom == null) {
+            tvActiveProviderBanner.text = "当前引擎：SnapQuiz 自建服务器"
+            boxSelfHostedInputs.visibility = View.VISIBLE
+            tvCustomProviderHint.visibility = View.GONE
+            bindModelSpinner(prefs.getModels(), prefs.modelId)
+        } else {
+            tvActiveProviderBanner.text = "当前引擎：${custom.name}（${custom.type.displayName}）"
+            boxSelfHostedInputs.visibility = View.GONE
+            tvCustomProviderHint.visibility = View.VISIBLE
+            tvCustomProviderHint.text = "直连地址：${custom.baseUrl}（点上方「API 提供商管理」可切换或编辑）"
+            bindModelSpinner(custom.models, custom.effectiveModelId())
+        }
+    }
+
+    private fun setupAutoDelayControls() {
+        findViewById<View>(R.id.btnOptMinMinus).setOnClickListener {
+            prefs.autoOptionDelayMinMs = prefs.autoOptionDelayMinMs - 100L
+            refreshAutoDelayLabels()
+        }
+        findViewById<View>(R.id.btnOptMinPlus).setOnClickListener {
+            prefs.autoOptionDelayMinMs = prefs.autoOptionDelayMinMs + 100L
+            refreshAutoDelayLabels()
+        }
+        findViewById<View>(R.id.btnOptMaxMinus).setOnClickListener {
+            prefs.autoOptionDelayMaxMs = prefs.autoOptionDelayMaxMs - 100L
+            refreshAutoDelayLabels()
+        }
+        findViewById<View>(R.id.btnOptMaxPlus).setOnClickListener {
+            prefs.autoOptionDelayMaxMs = prefs.autoOptionDelayMaxMs + 100L
+            refreshAutoDelayLabels()
+        }
+        findViewById<View>(R.id.btnNextMinMinus).setOnClickListener {
+            prefs.autoNextDelayMinMs = prefs.autoNextDelayMinMs - 500L
+            refreshAutoDelayLabels()
+        }
+        findViewById<View>(R.id.btnNextMinPlus).setOnClickListener {
+            prefs.autoNextDelayMinMs = prefs.autoNextDelayMinMs + 500L
+            refreshAutoDelayLabels()
+        }
+        findViewById<View>(R.id.btnNextMaxMinus).setOnClickListener {
+            prefs.autoNextDelayMaxMs = prefs.autoNextDelayMaxMs - 500L
+            refreshAutoDelayLabels()
+        }
+        findViewById<View>(R.id.btnNextMaxPlus).setOnClickListener {
+            prefs.autoNextDelayMaxMs = prefs.autoNextDelayMaxMs + 500L
+            refreshAutoDelayLabels()
+        }
+        findViewById<View>(R.id.btnSettleMinMinus).setOnClickListener {
+            prefs.autoPostNextSettleMinMs = prefs.autoPostNextSettleMinMs - 200L
+            refreshAutoDelayLabels()
+        }
+        findViewById<View>(R.id.btnSettleMinPlus).setOnClickListener {
+            prefs.autoPostNextSettleMinMs = prefs.autoPostNextSettleMinMs + 200L
+            refreshAutoDelayLabels()
+        }
+        findViewById<View>(R.id.btnSettleMaxMinus).setOnClickListener {
+            prefs.autoPostNextSettleMaxMs = prefs.autoPostNextSettleMaxMs - 200L
+            refreshAutoDelayLabels()
+        }
+        findViewById<View>(R.id.btnSettleMaxPlus).setOnClickListener {
+            prefs.autoPostNextSettleMaxMs = prefs.autoPostNextSettleMaxMs + 200L
+            refreshAutoDelayLabels()
+        }
+        findViewById<View>(R.id.btnAutoMaxQMinus).setOnClickListener {
+            prefs.autoMaxQuestions = prefs.autoMaxQuestions - 5
+            refreshAutoDelayLabels()
+        }
+        findViewById<View>(R.id.btnAutoMaxQPlus).setOnClickListener {
+            prefs.autoMaxQuestions = prefs.autoMaxQuestions + 5
+            refreshAutoDelayLabels()
+        }
+        refreshAutoDelayLabels()
+    }
+
+    private fun refreshAutoDelayLabels() {
+        tvOptMin.text = String.format(Locale.US, "%.1fs", prefs.autoOptionDelayMinMs / 1000.0)
+        tvOptMax.text = String.format(Locale.US, "%.1fs", prefs.autoOptionDelayMaxMs / 1000.0)
+        tvNextMin.text = String.format(Locale.US, "%.1fs", prefs.autoNextDelayMinMs / 1000.0)
+        tvNextMax.text = String.format(Locale.US, "%.1fs", prefs.autoNextDelayMaxMs / 1000.0)
+        tvSettleMin.text = String.format(Locale.US, "%.1fs", prefs.autoPostNextSettleMinMs / 1000.0)
+        tvSettleMax.text = String.format(Locale.US, "%.1fs", prefs.autoPostNextSettleMaxMs / 1000.0)
+        tvAutoMaxQ.text = "${prefs.autoMaxQuestions} 题"
     }
 
     private fun bindModelSpinner(models: List<ModelOption>, selectedId: String) {
@@ -267,12 +391,14 @@ class MainActivity : AppCompatActivity() {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (suppressSpinnerCallback) return
                 val picked = currentModels.getOrNull(position) ?: return
-                if (prefs.modelId != picked.id) {
-                    prefs.modelId = picked.id
-                    val url = etServerUrl.text.toString()
-                    val token = etApiToken.text.toString()
-                    uiScope.launch(Dispatchers.IO) {
-                        apiClient.warmupModel(url, token, picked.id)
+                if (prefs.getActiveModelId() != picked.id) {
+                    prefs.setActiveModelId(picked.id)
+                    if (prefs.getActiveCustomProvider() == null) {
+                        val url = etServerUrl.text.toString()
+                        val token = etApiToken.text.toString()
+                        uiScope.launch(Dispatchers.IO) {
+                            apiClient.warmupModel(url, token, picked.id)
+                        }
                     }
                 }
             }
@@ -289,7 +415,7 @@ class MainActivity : AppCompatActivity() {
         prefs.allowTools = cbAllowTools.isChecked
         prefs.showQuickDock = cbShowQuickDock.isChecked
         val pos = spModel.selectedItemPosition
-        currentModels.getOrNull(pos)?.let { prefs.modelId = it.id }
+        currentModels.getOrNull(pos)?.let { prefs.setActiveModelId(it.id) }
     }
 
     private fun refreshPermissionState() {
@@ -371,6 +497,36 @@ class MainActivity : AppCompatActivity() {
     private fun runConnectionTest() {
         tvConnStatus.text = "正在测试连接…"
         tvConnStatus.setTextColor(0xFF38BDF8.toInt())
+        val custom = prefs.getActiveCustomProvider()
+        if (custom != null) {
+            uiScope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    directClient.testAndFetchModels(custom)
+                }
+                if (res.ok) {
+                    if (res.models.isNotEmpty()) {
+                        val updated = custom.copy(
+                            models = res.models,
+                            selectedModelId = if (res.models.any { it.id == custom.selectedModelId }) {
+                                custom.selectedModelId
+                            } else {
+                                res.defaultModel ?: res.models.first().id
+                            }
+                        )
+                        val list = prefs.getCustomProviders().map { if (it.id == custom.id) updated else it }
+                        prefs.saveCustomProviders(list)
+                        bindModelSpinner(updated.models, updated.effectiveModelId())
+                    }
+                    tvConnStatus.text = "✓ ${res.message}"
+                    tvConnStatus.setTextColor(0xFF4ADE80.toInt())
+                } else {
+                    tvConnStatus.text = "✗ ${res.message}"
+                    tvConnStatus.setTextColor(0xFFFCA5A5.toInt())
+                }
+            }
+            return
+        }
+
         val url = prefs.serverUrl
         val token = prefs.apiToken
         uiScope.launch {

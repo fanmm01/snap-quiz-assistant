@@ -39,6 +39,7 @@ from quiz_common import (
     detect_image_ext,
     evaluate_agy_tool_permission,
     image_mime_type,
+    parse_auto_click_block,
     parse_quiz_sections,
     tool_boundary_instructions,
 )
@@ -678,7 +679,8 @@ class AgyQuizRunner:
                         sess_work_dir = None
 
                     self._schedule_idle()
-                    question, answer, explanation = parse_quiz_sections(raw_text)
+                    clean_raw, auto_click_plan = parse_auto_click_block(raw_text)
+                    question, answer, explanation = parse_quiz_sections(clean_raw)
                     usage = {
                         "input_tokens": int(usage_raw.get("inputTokens", 0) or 0),
                         "output_tokens": int(usage_raw.get("outputTokens", 0) or 0),
@@ -692,7 +694,8 @@ class AgyQuizRunner:
                         "question": question,
                         "answer": answer,
                         "explanation": explanation,
-                        "raw_text": raw_text,
+                        "raw_text": clean_raw,
+                        "auto_click": auto_click_plan,
                         "duration_seconds": round(time.monotonic() - started, 2),
                         "usage": usage,
                         "warm_hit": warm_hit,

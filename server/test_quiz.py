@@ -17,7 +17,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from app import create_app
 from config import load_config
-from quiz_common import QuizError, evaluate_agy_tool_permission
+from quiz_common import QuizError, evaluate_agy_tool_permission, parse_auto_click_block
 
 CODEX_MODEL = "codex:demo:low"
 AGY_MODEL = "gemini-4-neon-medium"
@@ -124,6 +124,30 @@ class PolicyGateTest(TestCase):
             )
             self.assertFalse(ok)
             self.assertEqual(st, "tools_disabled")
+
+    def test_auto_click_block_parsing_and_stripping(self):
+        raw = (
+            "【题目】测试多选题\n"
+            "【答案】A、C\n"
+            "【解析】A 与 C 正确。\n\n"
+            "【自动点击】\n"
+            "```json\n"
+            '{"coord_space":"norm_1000","options":[{"label":"A","x":500,"y":310},{"label":"C","x":500,"y":520}],'
+            '"confirm_button":{"label":"确定","x":500,"y":810},'
+            '"next_button":{"label":"下一题","x":760,"y":900},"can_continue":true,"note":""}\n'
+            "```"
+        )
+        cleaned, plan = parse_auto_click_block(raw)
+        self.assertNotIn("自动点击", cleaned)
+        self.assertNotIn("coord_space", cleaned)
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertEqual(plan["coord_space"], "norm_1000")
+        self.assertEqual(len(plan["options"]), 2)
+        self.assertEqual(plan["options"][1]["label"], "C")
+        self.assertEqual(plan["confirm_button"]["label"], "确定")
+        self.assertEqual(plan["next_button"]["x"], 760.0)
+        self.assertTrue(plan["can_continue"])
 
 
 FAKE_AGY_ACP_SCRIPT = r'''
@@ -322,6 +346,15 @@ for line in sys.stdin:
                 },
             })
             body = "【题目】搜索题\n【答案】2024年10月\n【解析】通过联网搜索确认"
+        elif "TRIGGER_AUTO_CLICK" in text:
+            body = (
+                "【题目】自动点击模拟题\n"
+                "【答案】B\n"
+                "【解析】B 正确\n\n"
+                "【自动点击】\n"
+                '{"coord_space":"norm_1000","options":[{"label":"B","x":500,"y":382}],'
+                '"confirm_button":null,"next_button":{"label":"下一题","x":743,"y":894},"can_continue":true}'
+            )
         else:
             body = (
                 f"【题目】sid={sid} turn={st['turns']} model={st['model']} img={has_img} imgs={img_count}\n"
@@ -491,6 +524,7 @@ class DualEngineV13Test(IsolatedAsyncioTestCase):
         close_session_id: str = "",
         extra_prompt: str = "",
         allow_tools: str | None = None,
+        auto_click: str | None = None,
     ):
         data = FormData()
         if images is not None:
@@ -510,6 +544,8 @@ class DualEngineV13Test(IsolatedAsyncioTestCase):
             data.add_field("extra_prompt", extra_prompt)
         if allow_tools is not None:
             data.add_field("allow_tools", allow_tools)
+        if auto_click is not None:
+            data.add_field("auto_click", auto_click)
         return await self.client.post("/api/solve", data=data)
 
     async def test_codex_sandboxed_tools_web_search_and_followup(self):
@@ -711,3 +747,20 @@ class DualEngineV13Test(IsolatedAsyncioTestCase):
         # 4. Exceeding max_images_per_turn (default 8) returns HTTP 400
         too_many = await self.solve(images=[IMAGE] * 9, model=AGY_MODEL)
         self.assertEqual(too_many.status, 400)
+
+    async def test_auto_click_end_to_end_and_clean_bridge(self):
+        r = await (
+            await self.solve(
+                model=AGY_MODEL,
+                extra_prompt="TRIGGER_AUTO_CLICK",
+                auto_click="1",
+            )
+        ).json()
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(r["answer"], "B")
+        self.assertNotIn("coord_space", r["explanation"])
+        self.assertNotIn("coord_space", self.bridge_pushes[-1]["content"])
+        ac = r["auto_click"]
+        self.assertIsNotNone(ac)
+        self.assertEqual(ac["options"][0]["x"], 500.0)
+        self.assertEqual(ac["next_button"]["y"], 894.0)

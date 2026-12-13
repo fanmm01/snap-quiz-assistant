@@ -23,7 +23,9 @@ import kotlin.math.roundToInt
 
 data class CapturedFrame(
     val jpegBytes: ByteArray,
-    val centerSignature: ByteArray
+    val centerSignature: ByteArray,
+    val jpegWidth: Int = 0,
+    val jpegHeight: Int = 0
 )
 
 /**
@@ -58,6 +60,12 @@ class ScreenCaptureManager(
 
     val isActive: Boolean
         get() = active && mediaProjection != null && virtualDisplay != null
+
+    val displayWidth: Int
+        get() = width
+
+    val displayHeight: Int
+        get() = height
 
     fun start(resultCode: Int, data: Intent): Boolean {
         stop()
@@ -142,8 +150,8 @@ class ScreenCaptureManager(
             }
             val frame = try {
                 val sig = computeCenterSignature(picked)
-                val jpeg = encodeScaledJpeg(picked, maxEdgePx, jpegQuality)
-                CapturedFrame(jpegBytes = jpeg, centerSignature = sig)
+                val (jpeg, jw, jh) = encodeScaledJpegWithDims(picked, maxEdgePx, jpegQuality)
+                CapturedFrame(jpegBytes = jpeg, centerSignature = sig, jpegWidth = jw, jpegHeight = jh)
             } catch (_: Throwable) {
                 null
             } finally {
@@ -302,7 +310,7 @@ class ScreenCaptureManager(
         }
     }
 
-    private fun encodeScaledJpeg(src: Bitmap, maxEdgePx: Int, quality: Int): ByteArray {
+    private fun encodeScaledJpegWithDims(src: Bitmap, maxEdgePx: Int, quality: Int): Triple<ByteArray, Int, Int> {
         val maxDim = max(src.width, src.height)
         val targetBmp = if (maxDim > maxEdgePx) {
             val ratio = maxEdgePx.toFloat() / maxDim.toFloat()
@@ -312,13 +320,14 @@ class ScreenCaptureManager(
         } else {
             src
         }
-
+        val outW = targetBmp.width
+        val outH = targetBmp.height
         val baos = ByteArrayOutputStream(128 * 1024)
         targetBmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
         if (targetBmp !== src) {
             targetBmp.recycle()
         }
-        return baos.toByteArray()
+        return Triple(baos.toByteArray(), outW, outH)
     }
 
     private fun releaseResources() {

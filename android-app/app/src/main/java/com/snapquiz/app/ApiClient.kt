@@ -33,6 +33,7 @@ data class SolveResult(
     val isFollowup: Boolean,
     val turnIndex: Int,
     val toolCallsUsed: Int,
+    val autoClick: AutoClickPlan? = null,
     val bridge: BridgeInfo?
 )
 
@@ -194,6 +195,9 @@ class ApiClient {
         followupText: String? = null,
         closeSessionId: String? = null,
         allowTools: Boolean = true,
+        autoClick: Boolean = false,
+        screenWidth: Int = 0,
+        screenHeight: Int = 0,
         listener: SolveStreamListener
     ) {
         cancelCurrent()
@@ -212,6 +216,11 @@ class ApiClient {
         fields["bridge_mode"] = bridgeMode
         fields["stream"] = "1"
         fields["allow_tools"] = if (allowTools) "1" else "0"
+        if (autoClick) {
+            fields["auto_click"] = "1"
+            if (screenWidth > 0) fields["screen_width"] = screenWidth.toString()
+            if (screenHeight > 0) fields["screen_height"] = screenHeight.toString()
+        }
         if (!sessionId.isNullOrBlank()) {
             fields["session_id"] = sessionId.trim()
         }
@@ -319,6 +328,7 @@ class ApiClient {
                                             error = it.optString("error", "")
                                         )
                                     }
+                                    val acObj = if (obj.isNull("auto_click")) null else obj.optJSONObject("auto_click")
                                     listener.onDone(
                                         SolveResult(
                                             model = obj.optString("model", model),
@@ -333,6 +343,7 @@ class ApiClient {
                                             isFollowup = obj.optBoolean("is_followup", !sessionId.isNullOrBlank()),
                                             turnIndex = obj.optInt("turn_index", 1),
                                             toolCallsUsed = obj.optInt("tool_calls_used", 0),
+                                            autoClick = QuizResponseParser.parseAutoClickJson(acObj),
                                             bridge = bridgeInfo
                                         )
                                     )

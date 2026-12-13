@@ -59,13 +59,22 @@ class FloatingQuizService : Service() {
         val toolCallsUsed: Int
     )
 
+    private data class ScheduledTap(
+        val target: TapTarget,
+        val delayBeforeMs: Long,
+        val showCountdown: Boolean,
+        val isNextButton: Boolean
+    )
+
     private enum class BubbleMode { IDLE, BUSY, ANSWER_GREEN }
     private enum class TextAttachMode { NONE, SINGLE, SCROLL }
 
     private lateinit var prefs: Prefs
     private lateinit var windowManager: WindowManager
     private lateinit var captureManager: ScreenCaptureManager
+    private lateinit var historyStore: QuizHistoryStore
     private val apiClient = ApiClient()
+    private val directClient = DirectApiClient()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -85,6 +94,13 @@ class FloatingQuizService : Service() {
     private var tvScrollBarStatus: TextView? = null
     private var btnScrollAddPage: TextView? = null
     private var btnScrollFinish: TextView? = null
+
+    // Transient Full-Auto Pilot Bar & Tap Marker
+    private var autoPilotBarView: View? = null
+    private var autoPilotBarParams: WindowManager.LayoutParams? = null
+    private var tvAutoPilotStatus: TextView? = null
+    private var btnAutoPauseResume: TextView? = null
+    private var tapMarkerView: View? = null
 
     // Primary UI views
     private lateinit var bubbleContainer: View
@@ -132,8 +148,12 @@ class FloatingQuizService : Service() {
     private var savedYBeforeInput: Int? = null
     private val streamBuffer = StringBuilder()
 
-    // Active question multi-turn session state
+    // Active question multi-turn session & local history tracking
     private var currentSessionId: String? = null
+    private var currentHistoryRecordId: Long = -1L
+    private var lastRequestFirstImage: ByteArray? = null
+    private var lastCapturedImgWidth: Int = 0
+    private var lastCapturedImgHeight: Int = 0
     private var currentQuestionText: String = ""
     private var lastValidBubbleAnswer: String? = null
     private val sessionTurns = ArrayList<TurnRecord>()
@@ -159,16 +179,27 @@ class FloatingQuizService : Service() {
     private var scrollMaxPagesCurrent = 4
     private var scrollBusyFrame = false
 
+    // Full-Auto Pilot state
+    private var isAutoPilotRunning = false
+    private var isAutoPilotPaused = false
+    private var autoPilotRunId = 0
+    private var autoQuestionsCompleted = 0
+    private var lastAutoFrameSig: ByteArray? = null
+    private var autoConsecutiveErrors = 0
+    private var pendingAutoResumeAction: (() -> Unit)? = null
+
     override fun onCreate() {
         super.onCreate()
         isRunning = true
         activeInstance = this
         prefs = Prefs(this)
+        historyStore = QuizHistoryStore(this)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         captureManager = ScreenCaptureManager(this) {
             needsReauth = true
+            stopAutoPilot(reason = null, restoreOverlays = true)
             abortScrollCapture(restoreOverlays = true)
-            apiClient.cancelCurrent()
+            cancelAllNetwork()
             showError("录屏会话已结束，请重新授权截屏权限", reauth = true, canReturnResult = false)
         }
     }
@@ -216,8 +247,10 @@ class FloatingQuizService : Service() {
         refreshModelBadgeAndChips()
         showIdle()
 
-        // Silently pre-spawn worker for currently selected model
-        triggerBackgroundWarmup(prefs.modelId)
+        // Silently pre-spawn server worker if using self-hosted SnapQuiz server
+        if (prefs.getActiveCustomProvider() == null) {
+            triggerBackgroundWarmup(prefs.modelId)
+        }
         return START_NOT_STICKY
     }
 
@@ -261,6 +294,11 @@ class FloatingQuizService : Service() {
             0
         }
         ServiceCompat.startForeground(this, NOTIF_ID, notification, fgsType)
+    }
+
+    private fun cancelAllNetwork() {
+        apiClient.cancelCurrent()
+        directClient.cancelCurrent()
     }
 
     private fun ensureOverlayAttached() {
@@ -332,6 +370,20 @@ class FloatingQuizService : Service() {
             }
         }
 
+        // Open History Viewer directly from overlay header
+        view.findViewById<View>(R.id.btnOpenHistory).setOnClickListener {
+            hideTextFollowupInput()
+            try {
+                val i = Intent(this, HistoryActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    putExtra(HistoryActivity.EXTRA_FROM_OVERLAY, true)
+                }
+                startActivity(i)
+            } catch (_: Throwable) {
+                Toast.makeText(this, "无法打开历史记录页面", Toast.LENGTH_SHORT).show()
+            }
+        }
+
         // Toggle Quick-Action Floating Dock right from header
         btnToggleDock.setOnClickListener {
             val next = !prefs.showQuickDock
@@ -363,7 +415,7 @@ class FloatingQuizService : Service() {
             openTextSelectSheet("explanation")
         }
 
-        // Follow-up controls (single screenshot, scroll multi-page, text + optional single/scroll)
+        // Follow-up controls
         val btnShotFu = view.findViewById<View>(R.id.btnScreenshotFollowup)
         btnShotFu.setOnClickListener {
             hideTextFollowupInput()
@@ -414,6 +466,12 @@ class FloatingQuizService : Service() {
         }
         view.findViewById<View>(R.id.btnStartScrollSolve).setOnClickListener {
             startScrollCaptureFlow(isFollowup = false, followupText = null, preserveCollapsed = false)
+        }
+        view.findViewById<View>(R.id.btnStartAutoMode).setOnClickListener {
+            startAutoPilot()
+        }
+        view.findViewById<View>(R.id.btnResultAutoMode).setOnClickListener {
+            startAutoPilot()
         }
         val btnNext = view.findViewById<View>(R.id.btnNextQuestion)
         btnNext.setOnClickListener {
@@ -634,7 +692,7 @@ class FloatingQuizService : Service() {
             btnToggleDock.alpha = if (show) 1.0f else 0.55f
         }
         val dock = quickDockView ?: return
-        if (!isScrollCapturing) {
+        if (!isScrollCapturing && !isAutoPilotRunning) {
             dock.visibility = if (show) View.VISIBLE else View.GONE
         }
     }
@@ -774,11 +832,13 @@ class FloatingQuizService : Service() {
     }
 
     private fun refreshModelBadgeAndChips() {
-        val currentId = prefs.modelId
-        val shortLabel = prefs.shortLabelFor(currentId)
+        val currentId = prefs.getActiveModelId()
+        val shortLabel = prefs.activeShortLabelFor(currentId)
         tvFloatModel.text = "$shortLabel ▾"
 
-        val groups = prefs.getModels().groupBy { it.family }
+        val activeModels = prefs.getActiveModels()
+        if (activeModels.isEmpty()) return
+        val groups = activeModels.groupBy { it.family }
         val selected = groups.entries.firstOrNull { (_, options) -> options.any { it.id == currentId } }
         showModelGroup(groups, selected?.key ?: groups.keys.first())
     }
@@ -786,6 +846,7 @@ class FloatingQuizService : Service() {
     private fun showModelGroup(groups: Map<String, List<ModelOption>>, family: String) {
         modelChipRow.removeAllViews()
         effortChipRow.removeAllViews()
+        val currentId = prefs.getActiveModelId()
         for ((name, options) in groups) {
             addChip(modelChipRow, name, name == family) {
                 if (options.size == 1 && options.first().effort == null) {
@@ -795,21 +856,28 @@ class FloatingQuizService : Service() {
                 }
             }
         }
-        for (opt in groups.getValue(family)) {
-            addChip(effortChipRow, opt.effort ?: opt.shortLabel, opt.id == prefs.modelId) {
-                selectModel(opt)
+        val groupOpts = groups.getValue(family)
+        val hasEfforts = groupOpts.size > 1 || groupOpts.firstOrNull()?.effort != null
+        (effortChipRow.parent as View).visibility = if (hasEfforts) View.VISIBLE else View.GONE
+        if (hasEfforts) {
+            for (opt in groupOpts) {
+                addChip(effortChipRow, opt.effort ?: opt.shortLabel, opt.id == currentId) {
+                    selectModel(opt)
+                }
             }
-        }
-        if (groups.getValue(family).none { it.id == prefs.modelId }) {
-            (effortChipRow.parent as View).scrollTo(0, 0)
+            if (groupOpts.none { it.id == currentId }) {
+                (effortChipRow.parent as View).scrollTo(0, 0)
+            }
         }
     }
 
     private fun selectModel(opt: ModelOption) {
-        if (prefs.modelId != opt.id) {
-            prefs.modelId = opt.id
+        if (prefs.getActiveModelId() != opt.id) {
+            prefs.setActiveModelId(opt.id)
             refreshModelBadgeAndChips()
-            triggerBackgroundWarmup(opt.id)
+            if (prefs.getActiveCustomProvider() == null) {
+                triggerBackgroundWarmup(opt.id)
+            }
             Toast.makeText(this, "已切换模型：${opt.shortLabel}", Toast.LENGTH_SHORT).show()
         }
         paneModelPicker.visibility = View.GONE
@@ -954,6 +1022,9 @@ class FloatingQuizService : Service() {
             showError("录屏会话未就绪，请重新授权截屏权限", reauth = true, canReturnResult = false)
             return
         }
+        if (isAutoPilotRunning) {
+            stopAutoPilot(reason = null, restoreOverlays = true)
+        }
         if (isScrollCapturing) {
             abortScrollCapture(restoreOverlays = true)
         }
@@ -961,6 +1032,7 @@ class FloatingQuizService : Service() {
         hideTextFollowupInput()
         val prevSessionId = currentSessionId
         currentSessionId = null
+        currentHistoryRecordId = -1L
         currentQuestionText = ""
         lastValidBubbleAnswer = null
         sessionTurns.clear()
@@ -973,13 +1045,16 @@ class FloatingQuizService : Service() {
         lastFailedWasScroll = false
 
         captureSingleCleanFrame(preserveCollapsed = preserveCollapsed) { frame ->
+            lastCapturedImgWidth = frame.jpegWidth
+            lastCapturedImgHeight = frame.jpegHeight
             executeSolveRequest(
                 jpegPages = listOf(frame.jpegBytes),
                 sessionId = null,
                 followupText = null,
                 closeSessionId = prevSessionId,
                 initialStatus = "正在上传截图 (${frame.jpegBytes.size / 1024} KB)…",
-                preserveCollapsed = preserveCollapsed
+                preserveCollapsed = preserveCollapsed,
+                autoClick = false
             )
         }
     }
@@ -989,6 +1064,9 @@ class FloatingQuizService : Service() {
             needsReauth = true
             showError("录屏会话未就绪，请重新授权截屏权限", reauth = true, canReturnResult = false)
             return
+        }
+        if (isAutoPilotRunning) {
+            stopAutoPilot(reason = null, restoreOverlays = true)
         }
         if (isScrollCapturing) {
             abortScrollCapture(restoreOverlays = true)
@@ -1007,13 +1085,16 @@ class FloatingQuizService : Service() {
         lastFailedWasScroll = false
 
         captureSingleCleanFrame(preserveCollapsed = preserveCollapsed) { frame ->
+            lastCapturedImgWidth = frame.jpegWidth
+            lastCapturedImgHeight = frame.jpegHeight
             executeSolveRequest(
                 jpegPages = listOf(frame.jpegBytes),
                 sessionId = sid,
                 followupText = followupText,
                 closeSessionId = null,
                 initialStatus = "正在上传补充截图 (${frame.jpegBytes.size / 1024} KB)…",
-                preserveCollapsed = preserveCollapsed
+                preserveCollapsed = preserveCollapsed,
+                autoClick = false
             )
         }
     }
@@ -1038,20 +1119,17 @@ class FloatingQuizService : Service() {
             followupText = followupText,
             closeSessionId = null,
             initialStatus = "正在发送文字追问…",
-            preserveCollapsed = false
+            preserveCollapsed = false,
+            autoClick = false
         )
     }
 
-    /**
-     * Captures a single clean frame while hiding BOTH main overlay AND Quick Dock.
-     * Respects [preserveCollapsed] so Quick Dock taps in collapsed mode never pop open the big card.
-     */
     private fun captureSingleCleanFrame(
         preserveCollapsed: Boolean,
         onCaptured: (CapturedFrame) -> Unit
     ) {
         solveJob?.cancel()
-        apiClient.cancelCurrent()
+        cancelAllNetwork()
         streamBuffer.setLength(0)
         paneModelPicker.visibility = View.GONE
 
@@ -1071,7 +1149,7 @@ class FloatingQuizService : Service() {
         mainHandler.postDelayed({
             captureManager.finishCaptureFrame { frame ->
                 root.visibility = View.VISIBLE
-                if (dock != null && prefs.showQuickDock) {
+                if (dock != null && prefs.showQuickDock && !isAutoPilotRunning) {
                     dock.visibility = View.VISIBLE
                 }
                 if (frame == null || frame.jpegBytes.isEmpty()) {
@@ -1087,6 +1165,437 @@ class FloatingQuizService : Service() {
         }, 160L)
     }
 
+    // ==================== v1.4.0 Full-Auto Pilot Engine ====================
+
+    private fun startAutoPilot() {
+        if (!captureManager.isActive) {
+            needsReauth = true
+            showError("录屏会话未就绪，请重新授权截屏权限", reauth = true, canReturnResult = false)
+            return
+        }
+        if (SnapQuizScrollService.instance == null) {
+            Toast.makeText(
+                this,
+                "全自动模式需先在主界面开启「自动滚屏手势（无障碍）」权限",
+                Toast.LENGTH_LONG
+            ).show()
+            try {
+                val i = Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                startActivity(i)
+            } catch (_: Throwable) {
+            }
+            return
+        }
+
+        if (isScrollCapturing) {
+            abortScrollCapture(restoreOverlays = true)
+        }
+        hideTextFollowupInput()
+        solveJob?.cancel()
+        cancelAllNetwork()
+        paneModelPicker.visibility = View.GONE
+
+        isAutoPilotRunning = true
+        isAutoPilotPaused = false
+        autoPilotRunId += 1
+        autoQuestionsCompleted = 0
+        lastAutoFrameSig = null
+        autoConsecutiveErrors = 0
+        pendingAutoResumeAction = null
+
+        // Keep main overlay collapsed as mini answer bubble so options stay completely unobstructed
+        setCollapsed(true)
+        quickDockView?.visibility = View.GONE
+        attachAutoPilotBar()
+
+        val runId = autoPilotRunId
+        updateAutoPilotBar("🤖 全自动启动 · 准备第 1 题…")
+        mainHandler.postDelayed({
+            runAutoPilotCycle(runId, retryDupOnce = true)
+        }, 350L)
+    }
+
+    private fun attachAutoPilotBar() {
+        detachAutoPilotBar()
+        val bar = LayoutInflater.from(this).inflate(R.layout.layout_auto_pilot_bar, null)
+        autoPilotBarView = bar
+        tvAutoPilotStatus = bar.findViewById(R.id.tvAutoPilotStatus)
+        btnAutoPauseResume = bar.findViewById(R.id.btnAutoPauseResume)
+        val btnStop = bar.findViewById<View>(R.id.btnAutoStop)
+
+        btnAutoPauseResume?.setOnClickListener {
+            if (!isAutoPilotRunning) return@setOnClickListener
+            isAutoPilotPaused = !isAutoPilotPaused
+            if (isAutoPilotPaused) {
+                btnAutoPauseResume?.text = "▶ 继续"
+                updateAutoPilotBar("⏸ 已暂停（第 ${autoQuestionsCompleted + 1} 题）")
+            } else {
+                btnAutoPauseResume?.text = "⏸ 暂停"
+                val resume = pendingAutoResumeAction
+                pendingAutoResumeAction = null
+                resume?.invoke()
+            }
+        }
+        btnStop.setOnClickListener {
+            stopAutoPilot("已手动停止全自动模式", restoreOverlays = true)
+        }
+
+        val dm = resources.displayMetrics
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = (32 * dm.density).toInt()
+        }
+        autoPilotBarParams = params
+        windowManager.addView(bar, params)
+    }
+
+    private fun detachAutoPilotBar() {
+        autoPilotBarView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Throwable) {
+            }
+        }
+        autoPilotBarView = null
+        autoPilotBarParams = null
+        tvAutoPilotStatus = null
+        btnAutoPauseResume = null
+        removeTapMarker()
+    }
+
+    private fun updateAutoPilotBar(text: String) {
+        tvAutoPilotStatus?.text = text
+    }
+
+    private fun runAutoPilotCycle(runId: Int, retryDupOnce: Boolean) {
+        if (!isAutoPilotRunning || runId != autoPilotRunId) return
+        if (isAutoPilotPaused) {
+            pendingAutoResumeAction = { runAutoPilotCycle(runId, retryDupOnce) }
+            return
+        }
+        if (autoQuestionsCompleted >= prefs.autoMaxQuestions) {
+            stopAutoPilot("已达到单次上限（${prefs.autoMaxQuestions} 题），全自动完成", restoreOverlays = true)
+            return
+        }
+
+        val qNum = autoQuestionsCompleted + 1
+        updateAutoPilotBar("🤖 第 $qNum 题 · 正在截屏…")
+        updateBubble(BubbleMode.BUSY, "…")
+
+        // Hide ALL overlays cleanly for clean frame capture
+        captureManager.beginCleanCaptureWindow()
+        rootView?.visibility = View.INVISIBLE
+        autoPilotBarView?.visibility = View.INVISIBLE
+
+        mainHandler.postDelayed({
+            if (!isAutoPilotRunning || runId != autoPilotRunId) return@postDelayed
+            captureManager.finishCaptureFrame(maxEdgePx = 1600, jpegQuality = 85) { frame ->
+                if (!isAutoPilotRunning || runId != autoPilotRunId) return@finishCaptureFrame
+                rootView?.visibility = View.VISIBLE
+                autoPilotBarView?.visibility = View.VISIBLE
+
+                if (frame == null || frame.jpegBytes.isEmpty()) {
+                    autoConsecutiveErrors += 1
+                    if (autoConsecutiveErrors >= 2) {
+                        stopAutoPilot("连续截屏失败，全自动已停止", restoreOverlays = true)
+                    } else {
+                        mainHandler.postDelayed({ runAutoPilotCycle(runId, retryDupOnce) }, 1000L)
+                    }
+                    return@finishCaptureFrame
+                }
+
+                // Anti-loop duplicate screen guard after clicking Next
+                val prevSig = lastAutoFrameSig
+                if (prevSig != null && ScreenCaptureManager.isDuplicateFrame(prevSig, frame.centerSignature)) {
+                    if (retryDupOnce) {
+                        updateAutoPilotBar("🤖 等待页面翻页…")
+                        mainHandler.postDelayed({ runAutoPilotCycle(runId, retryDupOnce = false) }, 1200L)
+                    } else {
+                        stopAutoPilot("画面未翻页（可能已到末题），全自动已停止", restoreOverlays = true)
+                    }
+                    return@finishCaptureFrame
+                }
+
+                lastAutoFrameSig = frame.centerSignature
+                lastCapturedImgWidth = frame.jpegWidth
+                lastCapturedImgHeight = frame.jpegHeight
+
+                val prevSessionId = currentSessionId
+                currentSessionId = null
+                currentHistoryRecordId = -1L
+                currentQuestionText = ""
+                sessionTurns.clear()
+                activeRequestIsFollowup = false
+                activeFollowupKindLabel = ""
+                activeFollowupUserText = ""
+
+                updateAutoPilotBar("🤖 第 $qNum 题 · AI 解题定位中…")
+                executeSolveRequest(
+                    jpegPages = listOf(frame.jpegBytes),
+                    sessionId = null,
+                    followupText = null,
+                    closeSessionId = prevSessionId,
+                    initialStatus = "全自动第 $qNum 题分析中…",
+                    preserveCollapsed = true,
+                    autoClick = true,
+                    onAutoDone = { result ->
+                        if (!isAutoPilotRunning || runId != autoPilotRunId) return@executeSolveRequest
+                        autoConsecutiveErrors = 0
+                        handleAutoPilotResult(runId, qNum, result)
+                    },
+                    onAutoError = { errMsg ->
+                        if (!isAutoPilotRunning || runId != autoPilotRunId) return@executeSolveRequest
+                        autoConsecutiveErrors += 1
+                        if (autoConsecutiveErrors >= 2) {
+                            stopAutoPilot("连续识别失败（$errMsg），全自动已停止", restoreOverlays = true)
+                        } else {
+                            updateAutoPilotBar("🤖 重试第 $qNum 题…")
+                            mainHandler.postDelayed({ runAutoPilotCycle(runId, retryDupOnce = false) }, 1500L)
+                        }
+                    }
+                )
+            }
+        }, 160L)
+    }
+
+    private fun handleAutoPilotResult(runId: Int, qNum: Int, result: SolveResult) {
+        val plan = result.autoClick
+        if (plan == null || !plan.canContinue || plan.options.isEmpty()) {
+            val note = plan?.note?.takeIf { it.isNotBlank() } ?: "本题无有效可点击选项"
+            stopAutoPilot("$note，全自动已停止", restoreOverlays = true)
+            return
+        }
+
+        val queue = ArrayList<ScheduledTap>()
+        plan.options.forEachIndexed { idx, opt ->
+            val delayMs = if (idx == 0) {
+                250L
+            } else {
+                prefs.sampleDelayMs(prefs.autoOptionDelayMinMs, prefs.autoOptionDelayMaxMs)
+            }
+            queue.add(ScheduledTap(opt, delayMs, showCountdown = idx > 0, isNextButton = false))
+        }
+        plan.confirmButton?.let { confirm ->
+            val d = prefs.sampleDelayMs(prefs.autoOptionDelayMinMs, prefs.autoOptionDelayMaxMs)
+            queue.add(ScheduledTap(confirm, d, showCountdown = true, isNextButton = false))
+        }
+
+        val hasNext = plan.nextButton != null && (autoQuestionsCompleted + 1) < prefs.autoMaxQuestions
+        if (hasNext && plan.nextButton != null) {
+            val nextDelayMs = prefs.sampleDelayMs(prefs.autoNextDelayMinMs, prefs.autoNextDelayMaxMs)
+            queue.add(ScheduledTap(plan.nextButton, nextDelayMs, showCountdown = true, isNextButton = true))
+        }
+
+        executeAutoTapQueue(
+            runId = runId,
+            qNum = qNum,
+            coordSpace = plan.coordSpace,
+            queue = queue,
+            index = 0,
+            continueLoopAfter = hasNext
+        )
+    }
+
+    private fun executeAutoTapQueue(
+        runId: Int,
+        qNum: Int,
+        coordSpace: String,
+        queue: List<ScheduledTap>,
+        index: Int,
+        continueLoopAfter: Boolean
+    ) {
+        if (!isAutoPilotRunning || runId != autoPilotRunId) return
+        if (isAutoPilotPaused) {
+            pendingAutoResumeAction = {
+                executeAutoTapQueue(runId, qNum, coordSpace, queue, index, continueLoopAfter)
+            }
+            return
+        }
+        if (index >= queue.size) {
+            autoQuestionsCompleted += 1
+            if (!continueLoopAfter) {
+                stopAutoPilot("已完成第 $qNum 题（无下一题或达上限），全自动结束", restoreOverlays = true)
+                return
+            }
+            val settleMs = prefs.sampleDelayMs(prefs.autoPostNextSettleMinMs, prefs.autoPostNextSettleMaxMs)
+            updateAutoPilotBar(String.format(Locale.US, "🤖 第 %d 题完成 · %.1fs 后下一题", qNum, settleMs / 1000.0))
+            mainHandler.postDelayed({
+                runAutoPilotCycle(runId, retryDupOnce = true)
+            }, settleMs)
+            return
+        }
+
+        val step = queue[index]
+        val lbl = step.target.label.ifBlank { if (step.isNextButton) "下一题" else "选项" }
+
+        waitWithCountdown(
+            runId = runId,
+            totalMs = step.delayBeforeMs,
+            statusPrefix = if (step.showCountdown) "🤖 第 $qNum 题 · %.1fs 后点「$lbl」" else null
+        ) {
+            if (!isAutoPilotRunning || runId != autoPilotRunId) return@waitWithCountdown
+            val a11y = SnapQuizScrollService.instance
+            if (a11y == null) {
+                stopAutoPilot("无障碍手势服务已断开，全自动已停止", restoreOverlays = true)
+                return@waitWithCountdown
+            }
+
+            val sw = captureManager.displayWidth
+            val sh = captureManager.displayHeight
+            val (px, py) = QuizResponseParser.toScreenPixels(
+                target = step.target,
+                coordSpace = coordSpace,
+                screenW = sw,
+                screenH = sh,
+                uploadedImgW = lastCapturedImgWidth,
+                uploadedImgH = lastCapturedImgHeight
+            )
+
+            // Safe-zone check: avoid system status bar, nav bar, and our own control bar
+            if (!isTapInSafeZone(px, py, sw, sh)) {
+                updateAutoPilotBar("⚠ 跳过危险区坐标「$lbl」")
+                executeAutoTapQueue(runId, qNum, coordSpace, queue, index + 1, continueLoopAfter)
+                return@waitWithCountdown
+            }
+
+            updateAutoPilotBar("🤖 第 $qNum 题 · 正在点击「$lbl」")
+            showTapMarker(px, py, lbl)
+            a11y.performTap(px, py) { _ ->
+                mainHandler.post {
+                    executeAutoTapQueue(runId, qNum, coordSpace, queue, index + 1, continueLoopAfter)
+                }
+            }
+        }
+    }
+
+    private fun waitWithCountdown(
+        runId: Int,
+        totalMs: Long,
+        statusPrefix: String?,
+        onDone: () -> Unit
+    ) {
+        if (totalMs <= 200L) {
+            mainHandler.postDelayed({
+                if (isAutoPilotRunning && runId == autoPilotRunId) onDone()
+            }, totalMs.coerceAtLeast(0L))
+            return
+        }
+        val startMs = System.currentTimeMillis()
+        var elapsedBeforePause = 0L
+
+        fun tick(segmentStart: Long) {
+            if (!isAutoPilotRunning || runId != autoPilotRunId) return
+            if (isAutoPilotPaused) {
+                elapsedBeforePause += (System.currentTimeMillis() - segmentStart).coerceAtLeast(0L)
+                pendingAutoResumeAction = { tick(System.currentTimeMillis()) }
+                return
+            }
+            val elapsed = elapsedBeforePause + (System.currentTimeMillis() - segmentStart)
+            val remaining = totalMs - elapsed
+            if (remaining <= 0L) {
+                onDone()
+                return
+            }
+            if (statusPrefix != null) {
+                updateAutoPilotBar(String.format(Locale.US, statusPrefix, remaining / 1000.0))
+            }
+            mainHandler.postDelayed({ tick(segmentStart) }, remaining.coerceAtMost(200L))
+        }
+        tick(startMs)
+    }
+
+    private fun isTapInSafeZone(px: Float, py: Float, screenW: Int, screenH: Int): Boolean {
+        if (screenW <= 0 || screenH <= 0) return false
+        if (px < 4f || px > screenW - 4f) return false
+        val minY = screenH * 0.035f
+        val maxY = screenH * 0.975f
+        if (py < minY || py > maxY) return false
+        // Reject taps landing on SnapQuiz's own autoPilotBarView
+        val bar = autoPilotBarView
+        if (bar != null && bar.visibility == View.VISIBLE && bar.width > 0 && bar.height > 0) {
+            val loc = IntArray(2)
+            bar.getLocationOnScreen(loc)
+            if (px >= loc[0] - 8 && px <= loc[0] + bar.width + 8 &&
+                py >= loc[1] - 8 && py <= loc[1] + bar.height + 8
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun showTapMarker(px: Float, py: Float, label: String) {
+        removeTapMarker()
+        val marker = LayoutInflater.from(this).inflate(R.layout.layout_tap_marker, null)
+        marker.findViewById<TextView>(R.id.tvTapMarkerLabel).text = label
+        val density = resources.displayMetrics.density
+        val halfRingPx = (15 * density).toInt()
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = (px.toInt() - halfRingPx).coerceAtLeast(0)
+            y = (py.toInt() - halfRingPx).coerceAtLeast(0)
+        }
+        tapMarkerView = marker
+        try {
+            windowManager.addView(marker, params)
+        } catch (_: Throwable) {
+            tapMarkerView = null
+            return
+        }
+        mainHandler.postDelayed({
+            if (tapMarkerView === marker) {
+                removeTapMarker()
+            }
+        }, 380L)
+    }
+
+    private fun removeTapMarker() {
+        tapMarkerView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Throwable) {
+            }
+        }
+        tapMarkerView = null
+    }
+
+    private fun stopAutoPilot(reason: String?, restoreOverlays: Boolean) {
+        val wasRunning = isAutoPilotRunning
+        isAutoPilotRunning = false
+        isAutoPilotPaused = false
+        autoPilotRunId += 1
+        pendingAutoResumeAction = null
+        lastAutoFrameSig = null
+        if (wasRunning) {
+            solveJob?.cancel()
+            cancelAllNetwork()
+        }
+        detachAutoPilotBar()
+        if (restoreOverlays) {
+            rootView?.visibility = View.VISIBLE
+            quickDockView?.visibility = if (prefs.showQuickDock) View.VISIBLE else View.GONE
+        }
+        if (!reason.isNullOrBlank()) {
+            Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
+        }
+    }
+
     // ==================== Scrolling / Multi-Page Capture Controller ====================
 
     private fun startScrollCaptureFlow(
@@ -1099,12 +1608,15 @@ class FloatingQuizService : Service() {
             showError("录屏会话未就绪，请重新授权截屏权限", reauth = true, canReturnResult = false)
             return
         }
+        if (isAutoPilotRunning) {
+            stopAutoPilot(reason = null, restoreOverlays = true)
+        }
         if (isScrollCapturing) {
             abortScrollCapture(restoreOverlays = true)
         }
         hideTextFollowupInput()
         solveJob?.cancel()
-        apiClient.cancelCurrent()
+        cancelAllNetwork()
         paneModelPicker.visibility = View.GONE
 
         val effFollowup = isFollowup && !currentSessionId.isNullOrBlank()
@@ -1123,7 +1635,6 @@ class FloatingQuizService : Service() {
         val a11y = SnapQuizScrollService.instance
         scrollAutoMode = (a11y != null)
 
-        // Hide main card & Quick Dock cleanly for unobstructed scrolling & capture
         rootView?.visibility = View.INVISIBLE
         quickDockView?.visibility = View.INVISIBLE
         attachScrollCaptureBar(autoMode = scrollAutoMode)
@@ -1248,7 +1759,6 @@ class FloatingQuizService : Service() {
                     return@finishCaptureFrame
                 }
 
-                // Bottom-of-page duplicate detection
                 val prevSig = scrollLastSignature
                 if (prevSig != null && ScreenCaptureManager.isDuplicateFrame(prevSig, frame.centerSignature)) {
                     Toast.makeText(
@@ -1284,7 +1794,6 @@ class FloatingQuizService : Service() {
                         if (!ok || scrollStopRequested) {
                             finishScrollCaptureAndSend()
                         } else {
-                            // Let page scrolling animation settle before capturing next frame
                             mainHandler.postDelayed({
                                 runAutoScrollStep(runId)
                             }, 460L)
@@ -1342,6 +1851,7 @@ class FloatingQuizService : Service() {
         if (!isFu) {
             val prevSessionId = currentSessionId
             currentSessionId = null
+            currentHistoryRecordId = -1L
             currentQuestionText = ""
             lastValidBubbleAnswer = null
             sessionTurns.clear()
@@ -1363,7 +1873,8 @@ class FloatingQuizService : Service() {
                 } else {
                     "正在上传截图 ($totalKb KB)…"
                 },
-                preserveCollapsed = preserveCollapsed
+                preserveCollapsed = preserveCollapsed,
+                autoClick = false
             )
         } else {
             val sid = currentSessionId
@@ -1392,7 +1903,8 @@ class FloatingQuizService : Service() {
                 } else {
                     "正在上传补充截图 ($totalKb KB)…"
                 },
-                preserveCollapsed = preserveCollapsed
+                preserveCollapsed = preserveCollapsed,
+                autoClick = false
             )
         }
     }
@@ -1407,11 +1919,11 @@ class FloatingQuizService : Service() {
         detachScrollCaptureBar()
         if (restoreOverlays) {
             rootView?.visibility = View.VISIBLE
-            quickDockView?.visibility = if (prefs.showQuickDock) View.VISIBLE else View.GONE
+            quickDockView?.visibility = if (prefs.showQuickDock && !isAutoPilotRunning) View.VISIBLE else View.GONE
         }
     }
 
-    // ==================== Solve Request & State Rendering ====================
+    // ==================== Unified Solve Routing & History Persistence ====================
 
     private fun executeSolveRequest(
         jpegPages: List<ByteArray>,
@@ -1419,73 +1931,114 @@ class FloatingQuizService : Service() {
         followupText: String?,
         closeSessionId: String?,
         initialStatus: String,
-        preserveCollapsed: Boolean
+        preserveCollapsed: Boolean,
+        autoClick: Boolean,
+        onAutoDone: ((SolveResult) -> Unit)? = null,
+        onAutoError: ((String) -> Unit)? = null
     ) {
         solveJob?.cancel()
-        apiClient.cancelCurrent()
+        cancelAllNetwork()
         paneModelPicker.visibility = View.GONE
         showAnalyzing(initialStatus, preserveCollapsed = preserveCollapsed)
 
-        val url = prefs.serverUrl
-        val token = prefs.apiToken
-        val model = prefs.modelId
-        val bridgeGroup = prefs.bridgeGroupId
-        val bridgeMode = prefs.bridgeMode
-        val allowTools = prefs.allowTools
+        if (sessionId.isNullOrBlank() && jpegPages.isNotEmpty()) {
+            lastRequestFirstImage = jpegPages.first()
+        }
 
-        solveJob = serviceScope.launch {
-            apiClient.solveBlocking(
-                serverUrl = url,
-                token = token,
-                model = model,
-                bridgeGroupId = bridgeGroup,
-                bridgeMode = bridgeMode,
-                jpegPages = jpegPages,
-                sessionId = sessionId,
-                followupText = followupText,
-                closeSessionId = closeSessionId,
-                allowTools = allowTools,
-                listener = object : SolveStreamListener {
-                    override fun onStatus(stage: String, message: String) {
-                        mainHandler.post {
-                            if (paneAnalyzing.visibility == View.VISIBLE) {
-                                tvStageStatus.text = message
-                            }
-                        }
+        val customProvider = prefs.getActiveCustomProvider()
+        val model = prefs.getActiveModelId()
+        val screenW = captureManager.displayWidth
+        val screenH = captureManager.displayHeight
+
+        val listener = object : SolveStreamListener {
+            override fun onStatus(stage: String, message: String) {
+                mainHandler.post {
+                    if (paneAnalyzing.visibility == View.VISIBLE) {
+                        tvStageStatus.text = message
                     }
-
-                    override fun onDelta(deltaText: String) {
-                        mainHandler.post {
-                            streamBuffer.append(deltaText)
-                            svStreamPreview.visibility = View.VISIBLE
-                            tvStreamPreview.text = streamBuffer.toString()
-                            svStreamPreview.post { svStreamPreview.fullScroll(ScrollView.FOCUS_DOWN) }
-                        }
-                    }
-
-                    override fun onDone(result: SolveResult) {
-                        mainHandler.post {
-                            handleSolveDone(result)
-                        }
-                    }
-
-                    override fun onError(message: String) {
-                        mainHandler.post {
-                            showError(
-                                message,
-                                reauth = false,
-                                canReturnResult = activeRequestIsFollowup && sessionTurns.isNotEmpty()
-                            )
-                        }
+                    if (isAutoPilotRunning && onAutoDone != null) {
+                        updateAutoPilotBar("🤖 第 ${autoQuestionsCompleted + 1} 题 · $message")
                     }
                 }
-            )
+            }
+
+            override fun onDelta(deltaText: String) {
+                mainHandler.post {
+                    streamBuffer.append(deltaText)
+                    svStreamPreview.visibility = View.VISIBLE
+                    tvStreamPreview.text = streamBuffer.toString()
+                    svStreamPreview.post { svStreamPreview.fullScroll(ScrollView.FOCUS_DOWN) }
+                }
+            }
+
+            override fun onDone(result: SolveResult) {
+                mainHandler.post {
+                    handleSolveDone(result, isAutoMode = autoClick)
+                    onAutoDone?.invoke(result)
+                }
+            }
+
+            override fun onError(message: String) {
+                mainHandler.post {
+                    if (onAutoError != null) {
+                        onAutoError.invoke(message)
+                    } else {
+                        showError(
+                            message,
+                            reauth = false,
+                            canReturnResult = activeRequestIsFollowup && sessionTurns.isNotEmpty()
+                        )
+                    }
+                }
+            }
+        }
+
+        if (customProvider != null) {
+            solveJob = serviceScope.launch {
+                directClient.solveBlocking(
+                    profile = customProvider,
+                    modelId = model,
+                    jpegPages = jpegPages,
+                    sessionId = sessionId,
+                    followupText = followupText,
+                    closeSessionId = closeSessionId,
+                    autoClick = autoClick,
+                    screenWidth = screenW,
+                    screenHeight = screenH,
+                    listener = listener
+                )
+            }
+        } else {
+            val url = prefs.serverUrl
+            val token = prefs.apiToken
+            val bridgeGroup = prefs.bridgeGroupId
+            val bridgeMode = prefs.bridgeMode
+            val allowTools = prefs.allowTools
+
+            solveJob = serviceScope.launch {
+                apiClient.solveBlocking(
+                    serverUrl = url,
+                    token = token,
+                    model = model,
+                    bridgeGroupId = bridgeGroup,
+                    bridgeMode = bridgeMode,
+                    jpegPages = jpegPages,
+                    sessionId = sessionId,
+                    followupText = followupText,
+                    closeSessionId = closeSessionId,
+                    allowTools = allowTools,
+                    autoClick = autoClick,
+                    screenWidth = screenW,
+                    screenHeight = screenH,
+                    listener = listener
+                )
+            }
         }
     }
 
     private fun cancelSolve() {
         solveJob?.cancel()
-        apiClient.cancelCurrent()
+        cancelAllNetwork()
         if (activeRequestIsFollowup && sessionTurns.isNotEmpty()) {
             restoreResultPane()
         } else {
@@ -1518,7 +2071,7 @@ class FloatingQuizService : Service() {
         paneError.visibility = View.GONE
     }
 
-    private fun handleSolveDone(res: SolveResult) {
+    private fun handleSolveDone(res: SolveResult, isAutoMode: Boolean) {
         if (res.sessionId.isNotBlank()) {
             currentSessionId = res.sessionId
         }
@@ -1551,7 +2104,60 @@ class FloatingQuizService : Service() {
             )
         )
 
-        renderResult(res.bridge, scrollToBottom = isFollowup)
+        val combinedExp = buildCombinedExplanationText()
+        persistToLocalHistory(
+            isFollowup = isFollowup,
+            res = res,
+            combinedExp = combinedExp,
+            questionText = currentQuestionText,
+            followupCount = (sessionTurns.size - 1).coerceAtLeast(0),
+            isAutoMode = isAutoMode
+        )
+
+        renderResult(res.bridge, combinedExp = combinedExp, scrollToBottom = isFollowup)
+    }
+
+    private fun persistToLocalHistory(
+        isFollowup: Boolean,
+        res: SolveResult,
+        combinedExp: String,
+        questionText: String,
+        followupCount: Int,
+        isAutoMode: Boolean
+    ) {
+        val providerName = prefs.getActiveProviderName()
+        val modelLabel = prefs.activeShortLabelFor(res.model)
+        val bridgeRef = res.bridge?.ref.orEmpty()
+        val thumbSrc = if (!isFollowup) lastRequestFirstImage else null
+
+        serviceScope.launch {
+            try {
+                if (!isFollowup || currentHistoryRecordId <= 0L) {
+                    val newId = historyStore.insertRecord(
+                        providerName = providerName,
+                        modelId = res.model,
+                        modelLabel = modelLabel,
+                        question = questionText,
+                        answer = res.answer,
+                        explanation = combinedExp,
+                        firstImageJpeg = thumbSrc,
+                        bridgeRef = bridgeRef,
+                        isAutoMode = isAutoMode
+                    )
+                    currentHistoryRecordId = newId
+                } else {
+                    historyStore.updateFollowup(
+                        recordId = currentHistoryRecordId,
+                        latestAnswer = res.answer,
+                        combinedExplanation = combinedExp,
+                        updatedQuestion = questionText,
+                        followupCount = followupCount,
+                        bridgeRef = bridgeRef
+                    )
+                }
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun restoreResultPane() {
@@ -1571,9 +2177,9 @@ class FloatingQuizService : Service() {
         paneError.visibility = View.GONE
     }
 
-    private fun renderResult(bridge: BridgeInfo?, scrollToBottom: Boolean) {
+    private fun renderResult(bridge: BridgeInfo?, combinedExp: String, scrollToBottom: Boolean) {
         val latest = sessionTurns.lastOrNull() ?: return
-        tvFloatModel.text = "${prefs.shortLabelFor(latest.model)} ▾"
+        tvFloatModel.text = "${prefs.activeShortLabelFor(latest.model)} ▾"
 
         val warmTag = if (latest.warmHit) "⚡" else ""
         val toolTag = if (latest.toolCallsUsed > 0) " · 🛠${latest.toolCallsUsed}" else ""
@@ -1587,9 +2193,8 @@ class FloatingQuizService : Service() {
         }
 
         tvAnswer.text = latest.answer.ifBlank { "（详见解析）" }
-        tvExplanation.text = buildCombinedExplanationText()
+        tvExplanation.text = combinedExp
 
-        // Update collapsed bubble to GREEN with the extracted answer option
         val bubbleAns = extractBubbleAnswer(latest.answer)
         if (bubbleAns != null) {
             lastValidBubbleAnswer = bubbleAns
@@ -1610,14 +2215,16 @@ class FloatingQuizService : Service() {
             btnToggleQuestion.visibility = View.GONE
         }
 
+        val customProv = prefs.getActiveCustomProvider()
         tvBridgeStatus.text = when {
-            bridge == null -> "Bridge：未返回归档信息"
+            customProv != null -> "✓ 直连 ${customProv.name} · 已存本机历史记录"
+            bridge == null -> "✓ 已存本机历史记录（未返回 Bridge 信息）"
             bridge.ok -> {
                 val noPart = if (bridge.questionNo > 0) "第${bridge.questionNo}题" else ""
                 val fuPart = if (sessionTurns.size > 1) " · 含${sessionTurns.size - 1}次追问" else ""
-                "✓ 已同步 logai Bridge: ${bridge.ref} ($noPart$fuPart)"
+                "✓ 已同步 logai Bridge: ${bridge.ref} ($noPart$fuPart) · 已存历史"
             }
-            else -> "⚠ Bridge 归档失败（服务端已本地留档）: ${bridge.error}"
+            else -> "⚠ Bridge 归档失败（已存本机历史与服务端留档）: ${bridge.error}"
         }
 
         svExplanation.post {
@@ -1642,7 +2249,7 @@ class FloatingQuizService : Service() {
                 sb.append(body)
             } else {
                 sb.append("\n\n──────────────\n")
-                sb.append("▸ 追问 $idx（${turn.kindLabel} · ${prefs.shortLabelFor(turn.model)}）\n")
+                sb.append("▸ 追问 $idx（${turn.kindLabel} · ${prefs.activeShortLabelFor(turn.model)}）\n")
                 if (turn.userText.isNotBlank()) {
                     sb.append("问：${turn.userText}\n")
                 }
@@ -1673,7 +2280,7 @@ class FloatingQuizService : Service() {
 
     private fun setTemporarilyHiddenInternal(hidden: Boolean) {
         mainHandler.post {
-            if (isScrollCapturing) return@post
+            if (isScrollCapturing || isAutoPilotRunning) return@post
             rootView?.visibility = if (hidden) View.GONE else View.VISIBLE
             quickDockView?.visibility = if (hidden || !prefs.showQuickDock) View.GONE else View.VISIBLE
         }
@@ -1692,19 +2299,24 @@ class FloatingQuizService : Service() {
         }
         val sidToClose = currentSessionId
         if (!sidToClose.isNullOrBlank()) {
-            val url = prefs.serverUrl
-            val token = prefs.apiToken
-            Thread {
-                apiClient.closeSession(url, token, sidToClose)
-            }.start()
+            directClient.closeSession(sidToClose)
+            if (prefs.getActiveCustomProvider() == null) {
+                val url = prefs.serverUrl
+                val token = prefs.apiToken
+                Thread {
+                    apiClient.closeSession(url, token, sidToClose)
+                }.start()
+            }
         }
+        stopAutoPilot(reason = null, restoreOverlays = false)
         abortScrollCapture(restoreOverlays = false)
         hideTextFollowupInput()
         solveJob?.cancel()
-        apiClient.cancelCurrent()
+        cancelAllNetwork()
         serviceScope.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         captureManager.destroy()
+        historyStore.close()
         quickDockView?.let {
             try {
                 windowManager.removeView(it)
@@ -1751,10 +2363,6 @@ class FloatingQuizService : Service() {
         private val MULTI_CHOICE_RE = Regex("^([A-H])(?:\\s*[,，、/\\s]+([A-H])){1,5}(?:\\b|[.。、\\s]|$)")
         private val COMPACT_CHOICE_RE = Regex("^([A-H]{1,6})(?:\\s*$|\\s*[.。、:：)）\\s])")
 
-        /**
-         * Extracts a concise answer option for the collapsed green floating bubble.
-         * Returns null when no valid question was recognized.
-         */
         fun extractBubbleAnswer(rawAnswer: String): String? {
             val trimmed = rawAnswer.trim()
             if (trimmed.isEmpty() || trimmed.contains("未识别到有效题目") || trimmed.contains("无法辨认")) {
@@ -1767,7 +2375,6 @@ class FloatingQuizService : Service() {
 
             val cleaned = PREFIX_STRIP_RE.replace(firstLine, "").trim()
 
-            // True / False questions
             when {
                 cleaned.startsWith("正确") || cleaned == "对" || cleaned == "√" ||
                     cleaned.equals("true", ignoreCase = true) || cleaned == "T" -> return "对"
@@ -1775,19 +2382,16 @@ class FloatingQuizService : Service() {
                     cleaned.equals("false", ignoreCase = true) || cleaned == "F" -> return "错"
             }
 
-            // Multiple-choice separated by commas/spaces: e.g. "A、C、D" -> "ACD"
             MULTI_CHOICE_RE.find(cleaned)?.let { m ->
                 val letters = m.value.filter { it in 'A'..'H' }
                 if (letters.isNotEmpty()) return letters
             }
 
-            // Single or compact choice: e.g. "C. -1" -> "C", "ACD" -> "ACD", "B" -> "B"
             COMPACT_CHOICE_RE.find(cleaned)?.let { m ->
                 val letters = m.groupValues[1]
                 if (letters.isNotEmpty()) return letters
             }
 
-            // Short numeric/fill-in answer
             val compact = cleaned.replace(" ", "")
             return if (compact.length <= 5) {
                 compact

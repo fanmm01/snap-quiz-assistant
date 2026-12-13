@@ -3,6 +3,7 @@ package com.snapquiz.app
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.random.Random
 
 data class ModelOption(
     val id: String,
@@ -78,6 +79,140 @@ class Prefs(context: Context) {
         get() = sp.getInt(KEY_SCROLL_MAX_PAGES, 4).coerceIn(2, 8)
         set(value) = sp.edit().putInt(KEY_SCROLL_MAX_PAGES, value.coerceIn(2, 8)).apply()
 
+    // v1.4.0: Multi-Provider Management
+    var activeProviderId: String
+        get() = sp.getString(KEY_ACTIVE_PROVIDER_ID, ProviderProfile.BUILTIN_SERVER_ID)?.trim().orEmpty()
+            .ifEmpty { ProviderProfile.BUILTIN_SERVER_ID }
+        set(value) = sp.edit().putString(KEY_ACTIVE_PROVIDER_ID, value.trim().ifEmpty { ProviderProfile.BUILTIN_SERVER_ID }).apply()
+
+    fun getCustomProviders(): List<ProviderProfile> {
+        val raw = sp.getString(KEY_CUSTOM_PROVIDERS_JSON, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val out = ArrayList<ProviderProfile>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                ProviderProfile.fromJson(obj)?.let { out.add(it) }
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    fun saveCustomProviders(list: List<ProviderProfile>) {
+        val arr = JSONArray()
+        for (p in list) {
+            arr.put(p.toJson())
+        }
+        sp.edit().putString(KEY_CUSTOM_PROVIDERS_JSON, arr.toString()).apply()
+    }
+
+    fun getActiveCustomProvider(): ProviderProfile? {
+        val id = activeProviderId
+        if (id == ProviderProfile.BUILTIN_SERVER_ID) return null
+        return getCustomProviders().firstOrNull { it.id == id }
+    }
+
+    fun getActiveProviderName(): String {
+        return getActiveCustomProvider()?.name ?: "SnapQuiz 服务器"
+    }
+
+    fun getActiveModels(): List<ModelOption> {
+        val custom = getActiveCustomProvider()
+        return if (custom != null) custom.models else getModels()
+    }
+
+    fun getActiveModelId(): String {
+        val custom = getActiveCustomProvider()
+        return if (custom != null) custom.effectiveModelId() else modelId
+    }
+
+    fun setActiveModelId(newModelId: String) {
+        val custom = getActiveCustomProvider()
+        if (custom == null) {
+            modelId = newModelId
+            return
+        }
+        val list = getCustomProviders().map { p ->
+            if (p.id == custom.id) p.copy(selectedModelId = newModelId) else p
+        }
+        saveCustomProviders(list)
+    }
+
+    fun activeShortLabelFor(id: String): String {
+        val custom = getActiveCustomProvider()
+        return if (custom != null) {
+            custom.models.firstOrNull { it.id == id }?.shortLabel ?: ProviderProfile.compactModelLabel(id)
+        } else {
+            shortLabelFor(id)
+        }
+    }
+
+    // v1.4.0: Full-Auto Mode Randomized Delay Ranges (min..max in milliseconds)
+    var autoOptionDelayMinMs: Long
+        get() = sp.getLong(KEY_AUTO_OPT_MIN_MS, 800L).coerceIn(200L, 8000L)
+        set(value) {
+            val v = value.coerceIn(200L, 8000L)
+            val ed = sp.edit().putLong(KEY_AUTO_OPT_MIN_MS, v)
+            if (autoOptionDelayMaxMs < v) ed.putLong(KEY_AUTO_OPT_MAX_MS, v)
+            ed.apply()
+        }
+
+    var autoOptionDelayMaxMs: Long
+        get() = sp.getLong(KEY_AUTO_OPT_MAX_MS, 1200L).coerceIn(autoOptionDelayMinMs, 8000L)
+        set(value) {
+            val v = value.coerceIn(200L, 8000L)
+            val ed = sp.edit().putLong(KEY_AUTO_OPT_MAX_MS, v)
+            if (autoOptionDelayMinMs > v) ed.putLong(KEY_AUTO_OPT_MIN_MS, v)
+            ed.apply()
+        }
+
+    var autoNextDelayMinMs: Long
+        get() = sp.getLong(KEY_AUTO_NEXT_MIN_MS, 2500L).coerceIn(500L, 15000L)
+        set(value) {
+            val v = value.coerceIn(500L, 15000L)
+            val ed = sp.edit().putLong(KEY_AUTO_NEXT_MIN_MS, v)
+            if (autoNextDelayMaxMs < v) ed.putLong(KEY_AUTO_NEXT_MAX_MS, v)
+            ed.apply()
+        }
+
+    var autoNextDelayMaxMs: Long
+        get() = sp.getLong(KEY_AUTO_NEXT_MAX_MS, 3500L).coerceIn(autoNextDelayMinMs, 15000L)
+        set(value) {
+            val v = value.coerceIn(500L, 15000L)
+            val ed = sp.edit().putLong(KEY_AUTO_NEXT_MAX_MS, v)
+            if (autoNextDelayMinMs > v) ed.putLong(KEY_AUTO_NEXT_MIN_MS, v)
+            ed.apply()
+        }
+
+    var autoPostNextSettleMinMs: Long
+        get() = sp.getLong(KEY_AUTO_SETTLE_MIN_MS, 1000L).coerceIn(500L, 8000L)
+        set(value) {
+            val v = value.coerceIn(500L, 8000L)
+            val ed = sp.edit().putLong(KEY_AUTO_SETTLE_MIN_MS, v)
+            if (autoPostNextSettleMaxMs < v) ed.putLong(KEY_AUTO_SETTLE_MAX_MS, v)
+            ed.apply()
+        }
+
+    var autoPostNextSettleMaxMs: Long
+        get() = sp.getLong(KEY_AUTO_SETTLE_MAX_MS, 1600L).coerceIn(autoPostNextSettleMinMs, 8000L)
+        set(value) {
+            val v = value.coerceIn(500L, 8000L)
+            val ed = sp.edit().putLong(KEY_AUTO_SETTLE_MAX_MS, v)
+            if (autoPostNextSettleMinMs > v) ed.putLong(KEY_AUTO_SETTLE_MIN_MS, v)
+            ed.apply()
+        }
+
+    var autoMaxQuestions: Int
+        get() = sp.getInt(KEY_AUTO_MAX_QUESTIONS, 30).coerceIn(5, 200)
+        set(value) = sp.edit().putInt(KEY_AUTO_MAX_QUESTIONS, value.coerceIn(5, 200)).apply()
+
+    fun sampleDelayMs(minMs: Long, maxMs: Long): Long {
+        if (maxMs <= minMs) return minMs
+        return Random.nextLong(minMs, maxMs + 1L)
+    }
+
     fun getModels(): List<ModelOption> {
         val raw = sp.getString(KEY_MODELS_CACHE, null)
         if (!raw.isNullOrBlank()) {
@@ -134,6 +269,15 @@ class Prefs(context: Context) {
         private const val KEY_QUICK_DOCK_X = "quick_dock_x"
         private const val KEY_QUICK_DOCK_Y = "quick_dock_y"
         private const val KEY_SCROLL_MAX_PAGES = "scroll_max_pages"
+        private const val KEY_ACTIVE_PROVIDER_ID = "active_provider_id"
+        private const val KEY_CUSTOM_PROVIDERS_JSON = "custom_providers_json"
+        private const val KEY_AUTO_OPT_MIN_MS = "auto_opt_min_ms"
+        private const val KEY_AUTO_OPT_MAX_MS = "auto_opt_max_ms"
+        private const val KEY_AUTO_NEXT_MIN_MS = "auto_next_min_ms"
+        private const val KEY_AUTO_NEXT_MAX_MS = "auto_next_max_ms"
+        private const val KEY_AUTO_SETTLE_MIN_MS = "auto_settle_min_ms"
+        private const val KEY_AUTO_SETTLE_MAX_MS = "auto_settle_max_ms"
+        private const val KEY_AUTO_MAX_QUESTIONS = "auto_max_questions"
         private const val KEY_MODELS_CACHE = "models_cache_json"
 
         val DEFAULT_MODELS = listOf(

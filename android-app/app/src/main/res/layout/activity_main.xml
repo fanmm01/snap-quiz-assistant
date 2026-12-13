@@ -33,7 +33,7 @@
                 android:background="@drawable/bg_badge_model"
                 android:paddingHorizontal="10dp"
                 android:paddingVertical="4dp"
-                android:text="v1.3.1"
+                android:text="v1.4.0"
                 android:textColor="#EFF6FF"
                 android:textSize="12sp"
                 android:textStyle="bold" />
@@ -43,9 +43,42 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="远端 agy / Codex 截屏答题，点击「测试连接 / 同步模型」获取可用模型，答题后自动归档至 logai Bridge"
+            android:text="支持自建服务器（agy / Codex）与自定义 API 直连，支持滚屏截全图、全自动点击连刷与本地历史搜题记录"
             android:textColor="#94A3B8"
             android:textSize="13sp" />
+
+        <!-- v1.4.0 Quick Entry Row: Provider Manager & Quiz History -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnManageProviders"
+                android:layout_width="0dp"
+                android:layout_height="42dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_btn_secondary"
+                android:text="🔌 API 提供商管理"
+                android:textAllCaps="false"
+                android:textColor="#E0F2FE"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnOpenHistoryMain"
+                android:layout_width="0dp"
+                android:layout_height="42dp"
+                android:layout_marginStart="8dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_btn_secondary"
+                android:text="📚 历史记录 (0)"
+                android:textAllCaps="false"
+                android:textColor="#DCFCE7"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+        </LinearLayout>
 
         <!-- Server & Model Card -->
         <LinearLayout
@@ -57,12 +90,19 @@
             android:padding="14dp">
 
             <TextView
+                android:id="@+id/tvActiveProviderBanner"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="服务端与模型配置"
-                android:textColor="#E2E8F0"
+                android:text="当前引擎：SnapQuiz 自建服务器"
+                android:textColor="#38BDF8"
                 android:textSize="15sp"
                 android:textStyle="bold" />
+
+            <LinearLayout
+                android:id="@+id/boxSelfHostedInputs"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
 
             <TextView
                 android:layout_width="match_parent"
@@ -107,6 +147,17 @@
                 android:textColor="#F8FAFC"
                 android:textColorHint="#64748B"
                 android:textSize="14sp" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvCustomProviderHint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text=""
+                android:textColor="#94A3B8"
+                android:textSize="12sp"
+                android:visibility="gone" />
 
             <TextView
                 android:layout_width="match_parent"
@@ -238,6 +289,372 @@
                     android:text="未检测"
                     android:textColor="#94A3B8"
                     android:textSize="12sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- v1.4.0 Full-Auto Randomized Delay Settings Card -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:background="@drawable/bg_section"
+            android:orientation="vertical"
+            android:padding="14dp">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="🤖 全自动模式随机延迟设置"
+                android:textColor="#E2E8F0"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="每次自动点击会在「最小 ~ 最大」区间内随机等待（设为相等即固定延迟；需开启下方无障碍手势权限）"
+                android:textColor="#94A3B8"
+                android:textSize="11.5sp" />
+
+            <!-- Option-to-option random delay -->
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="不同选项间随机延迟（默认 0.8s ~ 1.2s）"
+                android:textColor="#CBD5E1"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="最小"
+                    android:textColor="#94A3B8"
+                    android:textSize="11.5sp" />
+
+                <TextView
+                    android:id="@+id/btnOptMinMinus"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:gravity="center"
+                    android:text="−"
+                    android:textColor="#F8FAFC"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvOptMin"
+                    android:layout_width="46dp"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:text="0.8s"
+                    android:textColor="#38BDF8"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnOptMinPlus"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:gravity="center"
+                    android:text="+"
+                    android:textColor="#F8FAFC"
+                    android:textStyle="bold" />
+
+                <View
+                    android:layout_width="0dp"
+                    android:layout_height="1dp"
+                    android:layout_weight="1" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="最大"
+                    android:textColor="#94A3B8"
+                    android:textSize="11.5sp" />
+
+                <TextView
+                    android:id="@+id/btnOptMaxMinus"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:gravity="center"
+                    android:text="−"
+                    android:textColor="#F8FAFC"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvOptMax"
+                    android:layout_width="46dp"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:text="1.2s"
+                    android:textColor="#38BDF8"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnOptMaxPlus"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:gravity="center"
+                    android:text="+"
+                    android:textColor="#F8FAFC"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <!-- Delay before Next Question -->
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="距点击「下一题」随机延迟（默认 2.5s ~ 3.5s）"
+                android:textColor="#CBD5E1"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="最小"
+                    android:textColor="#94A3B8"
+                    android:textSize="11.5sp" />
+
+                <TextView
+                    android:id="@+id/btnNextMinMinus"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:gravity="center"
+                    android:text="−"
+                    android:textColor="#F8FAFC"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvNextMin"
+                    android:layout_width="46dp"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:text="2.5s"
+                    android:textColor="#4ADE80"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnNextMinPlus"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:gravity="center"
+                    android:text="+"
+                    android:textColor="#F8FAFC"
+                    android:textStyle="bold" />
+
+                <View
+                    android:layout_width="0dp"
+                    android:layout_height="1dp"
+                    android:layout_weight="1" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="最大"
+                    android:textColor="#94A3B8"
+                    android:textSize="11.5sp" />
+
+                <TextView
+                    android:id="@+id/btnNextMaxMinus"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:gravity="center"
+                    android:text="−"
+                    android:textColor="#F8FAFC"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvNextMax"
+                    android:layout_width="46dp"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:text="3.5s"
+                    android:textColor="#4ADE80"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnNextMaxPlus"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:gravity="center"
+                    android:text="+"
+                    android:textColor="#F8FAFC"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <!-- Post-next settle random delay & max questions -->
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="翻页后稳定随机等待（默认 1.0s ~ 1.6s）"
+                android:textColor="#CBD5E1"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="最小"
+                    android:textColor="#94A3B8"
+                    android:textSize="11.5sp" />
+
+                <TextView
+                    android:id="@+id/btnSettleMinMinus"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:gravity="center"
+                    android:text="−"
+                    android:textColor="#F8FAFC"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvSettleMin"
+                    android:layout_width="46dp"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:text="1.0s"
+                    android:textColor="#CBD5E1"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnSettleMinPlus"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:gravity="center"
+                    android:text="+"
+                    android:textColor="#F8FAFC"
+                    android:textStyle="bold" />
+
+                <View
+                    android:layout_width="0dp"
+                    android:layout_height="1dp"
+                    android:layout_weight="1" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="最大"
+                    android:textColor="#94A3B8"
+                    android:textSize="11.5sp" />
+
+                <TextView
+                    android:id="@+id/btnSettleMaxMinus"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:gravity="center"
+                    android:text="−"
+                    android:textColor="#F8FAFC"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvSettleMax"
+                    android:layout_width="46dp"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:text="1.6s"
+                    android:textColor="#CBD5E1"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnSettleMaxPlus"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:gravity="center"
+                    android:text="+"
+                    android:textColor="#F8FAFC"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="单次连刷安全上限"
+                    android:textColor="#CBD5E1"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/btnAutoMaxQMinus"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:gravity="center"
+                    android:text="−"
+                    android:textColor="#F8FAFC"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvAutoMaxQ"
+                    android:layout_width="54dp"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:text="30 题"
+                    android:textColor="#FDE68A"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnAutoMaxQPlus"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:gravity="center"
+                    android:text="+"
+                    android:textColor="#F8FAFC"
+                    android:textStyle="bold" />
             </LinearLayout>
         </LinearLayout>
 

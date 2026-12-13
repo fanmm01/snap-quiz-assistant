@@ -93,6 +93,42 @@ class SnapQuizScrollService : AccessibilityService() {
         }
     }
 
+    /**
+     * Dispatches a crisp 65ms single tap at physical screen pixel coordinates (x, y).
+     */
+    fun performTap(x: Float, y: Float, onComplete: (Boolean) -> Unit) {
+        val safeX = x.coerceAtLeast(1f)
+        val safeY = y.coerceAtLeast(1f)
+        val path = Path().apply {
+            moveTo(safeX, safeY)
+            lineTo(safeX + 0.5f, safeY + 0.5f)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 65L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+
+        val dispatched = try {
+            dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        onComplete(true)
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        onComplete(false)
+                    }
+                },
+                null
+            )
+        } catch (_: Throwable) {
+            false
+        }
+
+        if (!dispatched) {
+            onComplete(false)
+        }
+    }
+
     companion object {
         @Volatile
         var instance: SnapQuizScrollService? = null
