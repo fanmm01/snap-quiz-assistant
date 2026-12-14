@@ -3,6 +3,7 @@ package com.snapquiz.app
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.view.View
 import android.widget.Button
@@ -15,8 +16,8 @@ import androidx.appcompat.app.AppCompatActivity
 /**
  * Lightweight translucent Activity providing 100% crash-free native Android
  * partial text selection handles & system Copy action bar across Android 10-16.
- * Uses a separate taskAffinity + excludeFromRecents so dismissing it returns
- * straight to the underlying quiz app without surfacing MainActivity.
+ * Uses an in-process TextSelectPayloadHolder handoff so ultra-long answers never
+ * hit Android's Binder TransactionTooLargeException limit.
  */
 class TextSelectActivity : AppCompatActivity() {
 
@@ -24,42 +25,48 @@ class TextSelectActivity : AppCompatActivity() {
     private var explanationText: String = ""
     private var questionText: String = ""
 
+    private lateinit var tvAnswer: TextView
+    private lateinit var tvExplanation: TextView
+    private lateinit var boxQuestion: View
+    private lateinit var tvQuestion: TextView
+    private lateinit var svBody: ScrollView
+    private lateinit var boxExplanation: View
+    private lateinit var btnJumpQuestion: View
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_text_select)
 
-        answerText = intent?.getStringExtra(EXTRA_ANSWER).orEmpty()
-        explanationText = intent?.getStringExtra(EXTRA_EXPLANATION).orEmpty()
-        questionText = intent?.getStringExtra(EXTRA_QUESTION).orEmpty()
-        val focusSection = intent?.getStringExtra(EXTRA_FOCUS_SECTION).orEmpty()
-
-        // Cap card height cleanly to ~78% of display height so ScrollView scrolls smoothly
+        // Cap card height cleanly to ~84% of display height so ScrollView scrolls smoothly
         val selectCard = findViewById<LinearLayout>(R.id.selectCard)
         val dm = resources.displayMetrics
         selectCard.layoutParams = selectCard.layoutParams.apply {
-            height = (dm.heightPixels * 0.78f).toInt()
+            height = (dm.heightPixels * 0.84f).toInt()
         }
 
-        val tvAnswer = findViewById<TextView>(R.id.tvSelectAnswer)
-        val tvExplanation = findViewById<TextView>(R.id.tvSelectExplanation)
-        val boxQuestion = findViewById<View>(R.id.boxSelectQuestion)
-        val tvQuestion = findViewById<TextView>(R.id.tvSelectQuestion)
-        val svBody = findViewById<ScrollView>(R.id.svSelectBody)
-        val boxExplanation = findViewById<View>(R.id.boxSelectExplanation)
-
-        tvAnswer.text = answerText.ifBlank { "（无）" }
-        tvExplanation.text = explanationText.ifBlank { "（无）" }
-
-        if (questionText.isNotBlank()) {
-            boxQuestion.visibility = View.VISIBLE
-            tvQuestion.text = questionText
-        } else {
-            boxQuestion.visibility = View.GONE
-        }
+        tvAnswer = findViewById(R.id.tvSelectAnswer)
+        tvExplanation = findViewById(R.id.tvSelectExplanation)
+        boxQuestion = findViewById(R.id.boxSelectQuestion)
+        tvQuestion = findViewById(R.id.tvSelectQuestion)
+        svBody = findViewById(R.id.svSelectBody)
+        boxExplanation = findViewById(R.id.boxSelectExplanation)
+        btnJumpQuestion = findViewById(R.id.btnSelectJumpQuestion)
 
         findViewById<View>(R.id.selectScrim).setOnClickListener { finishQuietly() }
         findViewById<View>(R.id.btnSelectCloseX).setOnClickListener { finishQuietly() }
         findViewById<Button>(R.id.btnSheetDone).setOnClickListener { finishQuietly() }
+
+        findViewById<View>(R.id.btnSelectJumpAnswer).setOnClickListener {
+            svBody.smoothScrollTo(0, 0)
+        }
+        findViewById<View>(R.id.btnSelectJumpExplanation).setOnClickListener {
+            svBody.smoothScrollTo(0, boxExplanation.top)
+        }
+        btnJumpQuestion.setOnClickListener {
+            if (boxQuestion.visibility == View.VISIBLE) {
+                svBody.smoothScrollTo(0, boxQuestion.top)
+            }
+        }
 
         findViewById<View>(R.id.btnSheetCopyAnswer).setOnClickListener {
             copyToClipboard("SnapQuiz 答案", answerText)
@@ -81,8 +88,42 @@ class TextSelectActivity : AppCompatActivity() {
             copyToClipboard("SnapQuiz 完整解答", all)
         }
 
-        if (focusSection == "explanation") {
-            svBody.post { svBody.smoothScrollTo(0, boxExplanation.top) }
+        bindFromIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        bindFromIntent(intent)
+    }
+
+    private fun bindFromIntent(srcIntent: Intent?) {
+        val payloadId = srcIntent?.getLongExtra(EXTRA_PAYLOAD_ID, -1L) ?: -1L
+        val holderPayload = TextSelectPayloadHolder.peek(payloadId)
+
+        answerText = holderPayload?.answer ?: srcIntent?.getStringExtra(EXTRA_ANSWER).orEmpty()
+        explanationText = holderPayload?.explanation ?: srcIntent?.getStringExtra(EXTRA_EXPLANATION).orEmpty()
+        questionText = holderPayload?.question ?: srcIntent?.getStringExtra(EXTRA_QUESTION).orEmpty()
+        val focusSection = holderPayload?.focusSection ?: srcIntent?.getStringExtra(EXTRA_FOCUS_SECTION).orEmpty()
+
+        tvAnswer.text = answerText.ifBlank { "（无）" }
+        tvExplanation.text = explanationText.ifBlank { "（无）" }
+
+        if (questionText.isNotBlank()) {
+            boxQuestion.visibility = View.VISIBLE
+            btnJumpQuestion.visibility = View.VISIBLE
+            tvQuestion.text = questionText
+        } else {
+            boxQuestion.visibility = View.GONE
+            btnJumpQuestion.visibility = View.GONE
+        }
+
+        svBody.post {
+            if (focusSection == "explanation") {
+                svBody.smoothScrollTo(0, boxExplanation.top)
+            } else {
+                svBody.scrollTo(0, 0)
+            }
         }
     }
 
@@ -118,6 +159,7 @@ class TextSelectActivity : AppCompatActivity() {
     }
 
     companion object {
+        const val EXTRA_PAYLOAD_ID = "extra_payload_id"
         const val EXTRA_ANSWER = "extra_answer"
         const val EXTRA_EXPLANATION = "extra_explanation"
         const val EXTRA_QUESTION = "extra_question"

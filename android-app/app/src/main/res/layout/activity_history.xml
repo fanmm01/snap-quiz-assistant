@@ -31,9 +31,11 @@
             android:layout_height="wrap_content"
             android:layout_marginStart="10dp"
             android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
             android:text="历史搜题记录"
             android:textColor="#F8FAFC"
-            android:textSize="16sp"
+            android:textSize="15.5sp"
             android:textStyle="bold" />
 
         <TextView
@@ -61,7 +63,7 @@
             android:textSize="12sp" />
     </LinearLayout>
 
-    <!-- Search & Filter Bar -->
+    <!-- Multi-Keyword Search Input Bar -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -69,7 +71,7 @@
         android:orientation="horizontal"
         android:paddingHorizontal="12dp"
         android:paddingTop="10dp"
-        android:paddingBottom="8dp">
+        android:paddingBottom="6dp">
 
         <EditText
             android:id="@+id/etHistSearch"
@@ -77,7 +79,7 @@
             android:layout_height="40dp"
             android:layout_weight="1"
             android:background="@drawable/bg_input"
-            android:hint="搜索题干 / 答案 / 解析…"
+            android:hint="多关键词空格搜索：题干 / 答案 / 解析 / 模型…"
             android:imeOptions="actionSearch"
             android:inputType="text"
             android:paddingHorizontal="12dp"
@@ -87,28 +89,186 @@
             android:textSize="13sp" />
 
         <TextView
-            android:id="@+id/btnFilterAll"
-            android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:layout_marginStart="8dp"
-            android:background="@drawable/bg_pill_model_active"
-            android:gravity="center"
-            android:paddingHorizontal="10dp"
-            android:text="全部"
-            android:textColor="#FFFFFF"
-            android:textSize="12sp" />
-
-        <TextView
-            android:id="@+id/btnFilterStar"
-            android:layout_width="wrap_content"
+            android:id="@+id/btnClearHistSearch"
+            android:layout_width="34dp"
             android:layout_height="34dp"
             android:layout_marginStart="6dp"
-            android:background="@drawable/bg_pill_model_item"
+            android:background="@drawable/bg_btn_secondary"
             android:gravity="center"
-            android:paddingHorizontal="10dp"
-            android:text="★ 收藏"
+            android:text="✕"
             android:textColor="#CBD5E1"
-            android:textSize="12sp" />
+            android:textSize="12sp"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <!-- Filter Row 1: Category Chips -->
+    <HorizontalScrollView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:scrollbars="none"
+        android:paddingHorizontal="12dp"
+        android:paddingBottom="6dp">
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/btnFilterAll"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:background="@drawable/bg_pill_model_active"
+                android:gravity="center"
+                android:paddingHorizontal="11dp"
+                android:text="全部"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/btnFilterStar"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_pill_model_item"
+                android:gravity="center"
+                android:paddingHorizontal="11dp"
+                android:text="★ 收藏"
+                android:textColor="#CBD5E1"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/btnFilterFollowup"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_pill_model_item"
+                android:gravity="center"
+                android:paddingHorizontal="11dp"
+                android:text="💬 有追问"
+                android:textColor="#CBD5E1"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/btnFilterAuto"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_pill_model_item"
+                android:gravity="center"
+                android:paddingHorizontal="11dp"
+                android:text="🤖 全自动"
+                android:textColor="#CBD5E1"
+                android:textSize="12sp" />
+        </LinearLayout>
+    </HorizontalScrollView>
+
+    <!-- Filter Row 2: Time Range & Model Filter -->
+    <HorizontalScrollView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:scrollbars="none"
+        android:paddingHorizontal="12dp"
+        android:paddingBottom="6dp">
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/btnTimeAll"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:background="@drawable/bg_pill_model_active"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:text="不限时间"
+                android:textColor="#FFFFFF"
+                android:textSize="11.5sp" />
+
+            <TextView
+                android:id="@+id/btnTimeToday"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_pill_model_item"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:text="今天"
+                android:textColor="#CBD5E1"
+                android:textSize="11.5sp" />
+
+            <TextView
+                android:id="@+id/btnTime7d"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_pill_model_item"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:text="近7天"
+                android:textColor="#CBD5E1"
+                android:textSize="11.5sp" />
+
+            <TextView
+                android:id="@+id/btnTime30d"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_pill_model_item"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:text="近30天"
+                android:textColor="#CBD5E1"
+                android:textSize="11.5sp" />
+
+            <TextView
+                android:id="@+id/btnFilterModel"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/bg_pill_model_item"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:text="模型: 全部 ▾"
+                android:textColor="#93C5FD"
+                android:textSize="11.5sp" />
+        </LinearLayout>
+    </HorizontalScrollView>
+
+    <!-- Result Summary & Reset Strip -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="14dp"
+        android:paddingBottom="6dp">
+
+        <TextView
+            android:id="@+id/tvHistSummary"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="共 0 条记录 · 点击任意记录可查看全文并直接追问"
+            android:textColor="#94A3B8"
+            android:textSize="11.5sp" />
+
+        <TextView
+            android:id="@+id/btnResetHistFilter"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/bg_pill_model_item"
+            android:paddingHorizontal="8dp"
+            android:paddingVertical="2dp"
+            android:text="重置筛选"
+            android:textColor="#93C5FD"
+            android:textSize="11sp"
+            android:visibility="gone" />
     </LinearLayout>
 
     <TextView
@@ -127,9 +287,9 @@
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
+        android:clipToPadding="false"
         android:divider="@android:color/transparent"
         android:dividerHeight="8dp"
         android:paddingHorizontal="12dp"
-        android:paddingBottom="14dp"
-        android:clipToPadding="false" />
+        android:paddingBottom="14dp" />
 </LinearLayout>

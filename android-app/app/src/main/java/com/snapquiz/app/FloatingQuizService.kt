@@ -13,6 +13,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.graphics.RectF
@@ -20,6 +21,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -79,6 +81,7 @@ class FloatingQuizService : Service() {
         val isFollowup: Boolean,
         val parentSessionId: String?,
         val parentHistoryRecordId: Long,
+        val parentBaseFollowupCount: Int,
         val parentQuestionText: String,
         val parentTurnsSnapshot: List<TurnRecord>,
         val followupKindLabel: String,
@@ -160,8 +163,12 @@ class FloatingQuizService : Service() {
 
     private lateinit var tvTurnBadge: TextView
     private lateinit var tvDuration: TextView
+    private lateinit var btnJumpSection: TextView
+    private lateinit var btnToggleExpandCard: TextView
+    private lateinit var svResultBody: MaxHeightScrollView
+    private lateinit var boxAnswer: View
+    private lateinit var boxExplanation: View
     private lateinit var tvAnswer: TextView
-    private lateinit var svExplanation: MaxHeightScrollView
     private lateinit var tvExplanation: TextView
     private lateinit var btnToggleQuestion: TextView
     private lateinit var tvQuestionText: TextView
@@ -175,6 +182,7 @@ class FloatingQuizService : Service() {
     private lateinit var btnAttachScroll: TextView
     private var textAttachMode: TextAttachMode = TextAttachMode.NONE
 
+    private lateinit var svErrorMsg: MaxHeightScrollView
     private lateinit var tvErrorMsg: TextView
     private lateinit var btnErrorBack: Button
     private lateinit var btnErrorRetry: Button
@@ -182,11 +190,24 @@ class FloatingQuizService : Service() {
     private var isCollapsed = false
     private var needsReauth = false
     private var isInputFocused = false
+    private var isCardExpandedMode = false
     private var savedYBeforeInput: Int? = null
+    private var savedBubbleYBeforeExpand: Int? = null
+    private var userDraggedExpandedCard = false
+    private var isClampingOverlay = false
+    private var clampOverlayScheduled = false
     private val streamBuffer = StringBuilder()
+    private var lastStreamFlushUptimeMs = 0L
+    private var pendingStreamFlushRunnable: Runnable? = null
+    private val clampOverlayRunnable = Runnable {
+        clampOverlayScheduled = false
+        clampOverlayWithinScreenNow()
+    }
 
     // Active question multi-turn session & local history tracking
     private var currentSessionId: String? = null
+    private var currentHistoryContext: String? = null
+    private var loadedHistoryBaseFollowupCount: Int = 0
     private var currentHistoryRecordId: Long = -1L
     private var lastRequestFirstImage: ByteArray? = null
     private var lastCapturedImgWidth: Int = 0
@@ -459,8 +480,12 @@ class FloatingQuizService : Service() {
 
         tvTurnBadge = view.findViewById(R.id.tvTurnBadge)
         tvDuration = view.findViewById(R.id.tvDuration)
+        btnJumpSection = view.findViewById(R.id.btnJumpSection)
+        btnToggleExpandCard = view.findViewById(R.id.btnToggleExpandCard)
+        svResultBody = view.findViewById(R.id.svResultBody)
+        boxAnswer = view.findViewById(R.id.boxAnswer)
+        boxExplanation = view.findViewById(R.id.boxExplanation)
         tvAnswer = view.findViewById(R.id.tvAnswer)
-        svExplanation = view.findViewById(R.id.svExplanation)
         tvExplanation = view.findViewById(R.id.tvExplanation)
         btnToggleQuestion = view.findViewById(R.id.btnToggleQuestion)
         tvQuestionText = view.findViewById(R.id.tvQuestionText)
@@ -473,9 +498,33 @@ class FloatingQuizService : Service() {
         btnAttachCrop = view.findViewById(R.id.btnAttachCrop)
         btnAttachScroll = view.findViewById(R.id.btnAttachScroll)
 
+        svErrorMsg = view.findViewById(R.id.svErrorMsg)
         tvErrorMsg = view.findViewById(R.id.tvErrorMsg)
         btnErrorBack = view.findViewById(R.id.btnErrorBack)
         btnErrorRetry = view.findViewById(R.id.btnErrorRetry)
+
+        // Quick jump between 【答案】 and 【解析】 inside unified svResultBody
+        btnJumpSection.setOnClickListener {
+            val threshold = (boxExplanation.top - (24 * resources.displayMetrics.density).toInt()).coerceAtLeast(16)
+            if (svResultBody.scrollY >= threshold) {
+                svResultBody.smoothScrollTo(0, 0)
+            } else {
+                svResultBody.smoothScrollTo(0, boxExplanation.top)
+            }
+        }
+        svResultBody.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            updateJumpSectionPill(scrollY)
+        }
+
+        // Toggle standard (~46% height) vs expanded reading (~68% height) mode
+        btnToggleExpandCard.setOnClickListener {
+            isCardExpandedMode = !isCardExpandedMode
+            updateExpandCardToggleUi()
+            applyAdaptiveLayoutBounds()
+            svResultBody.post { updateJumpSectionPill(svResultBody.scrollY) }
+            scheduleClampOverlayWithinScreen()
+        }
+        updateExpandCardToggleUi()
 
         // Model pill click toggles inline model picker bar
         tvFloatModel.setOnClickListener {
@@ -486,6 +535,8 @@ class FloatingQuizService : Service() {
                 refreshModelBadgeAndChips()
                 paneModelPicker.visibility = View.VISIBLE
             }
+            applyAdaptiveLayoutBounds()
+            scheduleClampOverlayWithinScreen()
         }
 
         // Open History Viewer directly from overlay header
@@ -628,17 +679,17 @@ class FloatingQuizService : Service() {
                 stopSelf()
             } else if (lastFailedWasCrop) {
                 startRegionCropFlow(
-                    isFollowup = activeRequestIsFollowup && !currentSessionId.isNullOrBlank(),
+                    isFollowup = activeRequestIsFollowup && hasFollowupContext(),
                     followupText = lastFailedFollowupText,
                     preserveCollapsed = false
                 )
             } else if (lastFailedWasScroll) {
                 startScrollCaptureFlow(
-                    isFollowup = activeRequestIsFollowup && !currentSessionId.isNullOrBlank(),
+                    isFollowup = activeRequestIsFollowup && hasFollowupContext(),
                     followupText = lastFailedFollowupText,
                     preserveCollapsed = false
                 )
-            } else if (activeRequestIsFollowup && !currentSessionId.isNullOrBlank()) {
+            } else if (activeRequestIsFollowup && hasFollowupContext()) {
                 val retryText = lastFailedFollowupText
                 if (lastFailedFollowupHadImage) {
                     triggerScreenshotFollowup(retryText, preserveCollapsed = false)
@@ -658,18 +709,35 @@ class FloatingQuizService : Service() {
             } else {
                 tvQuestionText.visibility = View.VISIBLE
                 btnToggleQuestion.text = "▾ 收起题干"
+                svResultBody.post {
+                    svResultBody.smoothScrollTo(0, boxExplanation.top + btnToggleQuestion.top)
+                }
             }
+            svResultBody.post { updateJumpSectionPill(svResultBody.scrollY) }
+            scheduleClampOverlayWithinScreen()
         }
 
         // Dragging for header bar and mini bubble
-        attachDragHandler(headerBar, onClick = null)
-        attachDragHandler(bubbleContainer, onClick = { setCollapsed(false) })
+        attachDragHandler(headerBar, isExpandedCardHandle = true, onClick = null)
+        attachDragHandler(bubbleContainer, isExpandedCardHandle = false, onClick = { setCollapsed(false) })
+
+        cardContainer.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            val newH = bottom - top
+            val oldH = oldBottom - oldTop
+            if (!isCollapsed && newH > 0 && newH != oldH) {
+                scheduleClampOverlayWithinScreen()
+                if (paneResult.visibility == View.VISIBLE) {
+                    svResultBody.post { updateJumpSectionPill(svResultBody.scrollY) }
+                }
+            }
+        }
 
         val dm = resources.displayMetrics
-        val cardWidthPx = (326 * dm.density).toInt().coerceAtMost((dm.widthPixels * 0.92f).toInt())
+        val cardWidthPx = OverlayLayoutBudget.computeCardWidthPx(dm.widthPixels, dm.density)
         cardContainer.layoutParams = cardContainer.layoutParams.apply {
             width = cardWidthPx
         }
+        applyAdaptiveLayoutBounds()
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -950,6 +1018,12 @@ class FloatingQuizService : Service() {
             Toast.makeText(this, "当前暂无可选择的解答内容", Toast.LENGTH_SHORT).show()
             return
         }
+        val payloadId = TextSelectPayloadHolder.put(
+            answer = ans,
+            explanation = exp,
+            question = q,
+            focusSection = focusSection
+        )
         try {
             val intent = Intent(this, TextSelectActivity::class.java).apply {
                 addFlags(
@@ -957,10 +1031,11 @@ class FloatingQuizService : Service() {
                         Intent.FLAG_ACTIVITY_NO_ANIMATION or
                         Intent.FLAG_ACTIVITY_CLEAR_TOP
                 )
-                putExtra(TextSelectActivity.EXTRA_ANSWER, ans)
-                putExtra(TextSelectActivity.EXTRA_EXPLANATION, exp)
-                putExtra(TextSelectActivity.EXTRA_QUESTION, q)
+                putExtra(TextSelectActivity.EXTRA_PAYLOAD_ID, payloadId)
                 putExtra(TextSelectActivity.EXTRA_FOCUS_SECTION, focusSection)
+                putExtra(TextSelectActivity.EXTRA_ANSWER, TextSelectPayloadHolder.buildSafeIntentFallback(ans))
+                putExtra(TextSelectActivity.EXTRA_EXPLANATION, TextSelectPayloadHolder.buildSafeIntentFallback(exp))
+                putExtra(TextSelectActivity.EXTRA_QUESTION, TextSelectPayloadHolder.buildSafeIntentFallback(q))
             }
             startActivity(intent)
         } catch (e: Throwable) {
@@ -969,14 +1044,19 @@ class FloatingQuizService : Service() {
         }
     }
 
+    private fun hasFollowupContext(): Boolean =
+        !currentSessionId.isNullOrBlank() || !currentHistoryContext.isNullOrBlank()
+
     private fun showTextFollowupInput() {
-        if (currentSessionId.isNullOrBlank()) {
-            Toast.makeText(this, "请先完成当前题目的首次截屏答题", Toast.LENGTH_SHORT).show()
+        if (!hasFollowupContext()) {
+            Toast.makeText(this, "请先完成当前题目的首次截屏答题，或从历史记录载入题目", Toast.LENGTH_SHORT).show()
             return
         }
         paneModelPicker.visibility = View.GONE
         paneTextFollowup.visibility = View.VISIBLE
+        applyAdaptiveLayoutBounds()
         setOverlayFocusable(true)
+        scheduleClampOverlayWithinScreen()
         etFollowupInput.post {
             etFollowupInput.requestFocus()
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
@@ -995,6 +1075,10 @@ class FloatingQuizService : Service() {
         }
         if (isInputFocused) {
             setOverlayFocusable(false)
+        }
+        if (::svResultBody.isInitialized) {
+            applyAdaptiveLayoutBounds()
+            scheduleClampOverlayWithinScreen()
         }
     }
 
@@ -1111,6 +1195,8 @@ class FloatingQuizService : Service() {
             Toast.makeText(this, "已切换模型：${prefs.activeShortLabelFor(opt.id)}", Toast.LENGTH_SHORT).show()
         }
         paneModelPicker.visibility = View.GONE
+        applyAdaptiveLayoutBounds()
+        scheduleClampOverlayWithinScreen()
     }
 
     private fun addChip(row: LinearLayout, title: String, selected: Boolean, action: () -> Unit) {
@@ -1158,7 +1244,7 @@ class FloatingQuizService : Service() {
         }
     }
 
-    private fun attachDragHandler(target: View, onClick: (() -> Unit)?) {
+    private fun attachDragHandler(target: View, isExpandedCardHandle: Boolean, onClick: (() -> Unit)?) {
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
         var startX = 0
         var startY = 0
@@ -1185,6 +1271,10 @@ class FloatingQuizService : Service() {
                         moved = true
                     }
                     if (moved) {
+                        if (isExpandedCardHandle) {
+                            userDraggedExpandedCard = true
+                            savedBubbleYBeforeExpand = null
+                        }
                         val dm = resources.displayMetrics
                         val maxX = (dm.widthPixels - root.width).coerceAtLeast(0)
                         val maxY = (dm.heightPixels - root.height).coerceAtLeast(0)
@@ -1209,25 +1299,230 @@ class FloatingQuizService : Service() {
         }
     }
 
+    private fun updateExpandCardToggleUi() {
+        if (!::btnToggleExpandCard.isInitialized) return
+        if (isCardExpandedMode) {
+            btnToggleExpandCard.text = "⤡ 标准"
+            btnToggleExpandCard.setBackgroundResource(R.drawable.bg_pill_model_active)
+            btnToggleExpandCard.setTextColor(0xFFFFFFFF.toInt())
+        } else {
+            btnToggleExpandCard.text = "⤢ 放大"
+            btnToggleExpandCard.setBackgroundResource(R.drawable.bg_pill_model_item)
+            btnToggleExpandCard.setTextColor(0xFFCBD5E1.toInt())
+        }
+    }
+
+    private fun applyAdaptiveLayoutBounds() {
+        if (!::cardContainer.isInitialized || !::svResultBody.isInitialized) return
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels
+        val screenH = dm.heightPixels
+        val density = dm.density
+
+        val targetCardWidth = OverlayLayoutBudget.computeCardWidthPx(screenW, density)
+        val lp = cardContainer.layoutParams
+        if (lp != null && lp.width != targetCardWidth) {
+            lp.width = targetCardWidth
+            cardContainer.layoutParams = lp
+        }
+
+        val modelPickerOpen = ::paneModelPicker.isInitialized && paneModelPicker.visibility == View.VISIBLE
+        val followupOpen = ::paneTextFollowup.isInitialized && paneTextFollowup.visibility == View.VISIBLE
+
+        svResultBody.maxHeightPx = OverlayLayoutBudget.computeResultBodyMaxHeightPx(
+            screenWidthPx = screenW,
+            screenHeightPx = screenH,
+            density = density,
+            isExpandedMode = isCardExpandedMode,
+            isModelPickerVisible = modelPickerOpen,
+            isTextFollowupVisible = followupOpen
+        )
+        if (::svStreamPreview.isInitialized) {
+            svStreamPreview.maxHeightPx = OverlayLayoutBudget.computeStreamPreviewMaxHeightPx(
+                screenWidthPx = screenW,
+                screenHeightPx = screenH,
+                density = density,
+                isModelPickerVisible = modelPickerOpen
+            )
+        }
+        if (::svErrorMsg.isInitialized) {
+            svErrorMsg.maxHeightPx = OverlayLayoutBudget.computeErrorMaxHeightPx(
+                screenWidthPx = screenW,
+                screenHeightPx = screenH,
+                density = density,
+                isModelPickerVisible = modelPickerOpen
+            )
+        }
+    }
+
+    private fun scheduleClampOverlayWithinScreen() {
+        if (rootView == null || isCollapsed) return
+        if (clampOverlayScheduled) return
+        clampOverlayScheduled = true
+        mainHandler.post(clampOverlayRunnable)
+    }
+
+    private fun clampOverlayWithinScreenNow() {
+        val root = rootView ?: return
+        val params = layoutParams ?: return
+        if (isCollapsed || isClampingOverlay) return
+
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels
+        val screenH = dm.heightPixels
+        val density = dm.density
+
+        val viewW = root.width.takeIf { it > 0 } ?: cardContainer.layoutParams?.width ?: 0
+        val viewH = root.height.takeIf { it > 0 } ?: return
+
+        val topSafe = OverlayLayoutBudget.defaultTopSafeMarginPx(screenW, screenH, density)
+        val baseBottomSafe = OverlayLayoutBudget.defaultBottomSafeMarginPx(screenW, screenH, density)
+        val bottomSafe = if (isInputFocused) {
+            baseBottomSafe + (screenH * (if (screenW > screenH) 0.44f else 0.36f)).toInt()
+        } else {
+            baseBottomSafe
+        }
+
+        val clamped = OverlayLayoutBudget.clampOverlayPosition(
+            currentX = params.x,
+            currentY = params.y,
+            viewWidth = viewW,
+            viewHeight = viewH,
+            screenWidth = screenW,
+            screenHeight = screenH,
+            topSafePx = topSafe,
+            bottomSafePx = bottomSafe
+        )
+        if (clamped.changed) {
+            isClampingOverlay = true
+            params.x = clamped.x
+            params.y = clamped.y
+            try {
+                windowManager.updateViewLayout(root, params)
+            } catch (_: Throwable) {
+            } finally {
+                isClampingOverlay = false
+            }
+        }
+    }
+
+    private fun updateJumpSectionPill(scrollY: Int) {
+        if (!::btnJumpSection.isInitialized || !::svResultBody.isInitialized) return
+        if (paneResult.visibility != View.VISIBLE) {
+            btnJumpSection.visibility = View.GONE
+            return
+        }
+        val density = resources.displayMetrics.density
+        val contentH = svResultBody.getChildAt(0)?.height ?: 0
+        val viewportH = svResultBody.height
+        val canScroll = viewportH > 0 && contentH > viewportH + (12 * density).toInt()
+        val longAns = OverlayLayoutBudget.isLongAnswer(tvAnswer.text?.toString().orEmpty())
+
+        if (!canScroll && !longAns) {
+            btnJumpSection.visibility = View.GONE
+            return
+        }
+        btnJumpSection.visibility = View.VISIBLE
+        val expThreshold = (boxExplanation.top - (24 * density).toInt()).coerceAtLeast(16)
+        if (scrollY >= expThreshold) {
+            btnJumpSection.text = "↑ 答案"
+            btnJumpSection.setTextColor(0xFF86EFAC.toInt())
+        } else {
+            btnJumpSection.text = "↓ 解析"
+            btnJumpSection.setTextColor(0xFF93C5FD.toInt())
+        }
+    }
+
+    private fun cancelPendingStreamFlush() {
+        pendingStreamFlushRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingStreamFlushRunnable = null
+        lastStreamFlushUptimeMs = 0L
+    }
+
+    private fun flushStreamPreviewNow() {
+        pendingStreamFlushRunnable = null
+        if (!::paneAnalyzing.isInitialized || paneAnalyzing.visibility != View.VISIBLE) return
+        val full = streamBuffer.toString()
+        if (full.isEmpty()) return
+
+        val density = resources.displayMetrics.density
+        val contentH = svStreamPreview.getChildAt(0)?.height ?: 0
+        val wasNearBottom = contentH == 0 ||
+            (svStreamPreview.scrollY + svStreamPreview.height >= contentH - (48 * density).toInt())
+
+        svStreamPreview.visibility = View.VISIBLE
+        tvStreamPreview.text = OverlayLayoutBudget.formatStreamPreviewTail(full)
+        lastStreamFlushUptimeMs = SystemClock.uptimeMillis()
+
+        if (wasNearBottom) {
+            svStreamPreview.post { svStreamPreview.fullScroll(ScrollView.FOCUS_DOWN) }
+        }
+    }
+
+    private fun scheduleStreamPreviewFlush() {
+        val now = SystemClock.uptimeMillis()
+        val elapsed = now - lastStreamFlushUptimeMs
+        if (elapsed >= STREAM_PREVIEW_FLUSH_INTERVAL_MS && pendingStreamFlushRunnable == null) {
+            flushStreamPreviewNow()
+            return
+        }
+        if (pendingStreamFlushRunnable != null) return
+        val delay = (STREAM_PREVIEW_FLUSH_INTERVAL_MS - elapsed).coerceIn(16L, STREAM_PREVIEW_FLUSH_INTERVAL_MS)
+        val r = Runnable { flushStreamPreviewNow() }
+        pendingStreamFlushRunnable = r
+        mainHandler.postDelayed(r, delay)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        mainHandler.post {
+            applyAdaptiveLayoutBounds()
+            scheduleClampOverlayWithinScreen()
+            applyQuickDockItems()
+            if (::paneResult.isInitialized && paneResult.visibility == View.VISIBLE) {
+                svResultBody.post { updateJumpSectionPill(svResultBody.scrollY) }
+            }
+        }
+    }
+
     private fun setCollapsed(collapsed: Boolean) {
+        val wasCollapsed = isCollapsed
         isCollapsed = collapsed
+        val root = rootView
+        val params = layoutParams
+
         if (collapsed) {
             hideTextFollowupInput()
             paneModelPicker.visibility = View.GONE
+        } else if (wasCollapsed && params != null) {
+            savedBubbleYBeforeExpand = params.y
+            userDraggedExpandedCard = false
         }
+
         bubbleContainer.visibility = if (collapsed) View.VISIBLE else View.GONE
         cardContainer.visibility = if (collapsed) View.GONE else View.VISIBLE
 
-        val root = rootView ?: return
-        val params = layoutParams ?: return
+        if (root == null || params == null) return
         val dm = resources.displayMetrics
         if (!collapsed) {
+            applyAdaptiveLayoutBounds()
             val estW = cardContainer.layoutParams.width
             params.x = params.x.coerceIn(0, (dm.widthPixels - estW).coerceAtLeast(0))
+        } else {
+            val savedY = savedBubbleYBeforeExpand
+            if (!userDraggedExpandedCard && savedY != null) {
+                val bubbleSize = (54 * dm.density).toInt()
+                params.y = savedY.coerceIn(0, (dm.heightPixels - bubbleSize).coerceAtLeast(0))
+            }
+            savedBubbleYBeforeExpand = null
+            userDraggedExpandedCard = false
         }
         try {
             windowManager.updateViewLayout(root, params)
         } catch (_: Throwable) {
+        }
+        if (!collapsed) {
+            scheduleClampOverlayWithinScreen()
         }
     }
 
@@ -1277,6 +1572,8 @@ class FloatingQuizService : Service() {
         hideTextFollowupInput()
         val prevSessionId = currentSessionId
         currentSessionId = null
+        currentHistoryContext = null
+        loadedHistoryBaseFollowupCount = 0
         currentHistoryRecordId = -1L
         currentQuestionText = ""
         lastValidBubbleAnswer = null
@@ -1320,11 +1617,12 @@ class FloatingQuizService : Service() {
         if (isRegionCropping) {
             abortRegionCrop(restoreOverlays = true)
         }
-        val sid = currentSessionId
-        if (sid.isNullOrBlank()) {
+        if (!hasFollowupContext()) {
             triggerNewQuestionCapture(preserveCollapsed = preserveCollapsed)
             return
         }
+        val sid = currentSessionId
+        val histCtx = if (sid.isNullOrBlank()) currentHistoryContext else null
 
         activeRequestIsFollowup = true
         activeFollowupUserText = followupText.orEmpty()
@@ -1341,6 +1639,7 @@ class FloatingQuizService : Service() {
                 jpegPages = listOf(frame.jpegBytes),
                 sessionId = sid,
                 followupText = followupText,
+                historyContext = histCtx,
                 closeSessionId = null,
                 initialStatus = "正在上传补充截图 (${frame.jpegBytes.size / 1024} KB)…",
                 preserveCollapsed = preserveCollapsed,
@@ -1350,11 +1649,12 @@ class FloatingQuizService : Service() {
     }
 
     private fun startFollowupTextRequest(followupText: String) {
-        val sid = currentSessionId
-        if (sid.isNullOrBlank()) {
-            Toast.makeText(this, "请先截屏完成首轮答题", Toast.LENGTH_SHORT).show()
+        if (!hasFollowupContext()) {
+            Toast.makeText(this, "请先截屏完成首轮答题，或从历史记录载入题目", Toast.LENGTH_SHORT).show()
             return
         }
+        val sid = currentSessionId
+        val histCtx = if (sid.isNullOrBlank()) currentHistoryContext else null
 
         activeRequestIsFollowup = true
         activeFollowupUserText = followupText
@@ -1368,6 +1668,7 @@ class FloatingQuizService : Service() {
             jpegPages = emptyList(),
             sessionId = sid,
             followupText = followupText,
+            historyContext = histCtx,
             closeSessionId = null,
             initialStatus = "正在发送文字追问…",
             preserveCollapsed = false,
@@ -1610,6 +1911,8 @@ class FloatingQuizService : Service() {
 
                 val prevSessionId = currentSessionId
                 currentSessionId = null
+                currentHistoryContext = null
+                loadedHistoryBaseFollowupCount = 0
                 currentHistoryRecordId = -1L
                 currentQuestionText = ""
                 sessionTurns.clear()
@@ -2443,7 +2746,7 @@ class FloatingQuizService : Service() {
         releaseForegroundForNewAction(forceCancelEvenIfTimedOut = false)
         paneModelPicker.visibility = View.GONE
 
-        val effFollowup = isFollowup && !currentSessionId.isNullOrBlank()
+        val effFollowup = isFollowup && hasFollowupContext()
         isRegionCropping = true
         regionCropRunId += 1
         val runId = regionCropRunId
@@ -2599,6 +2902,8 @@ class FloatingQuizService : Service() {
         if (!isFollowup) {
             val prevSessionId = currentSessionId
             currentSessionId = null
+            currentHistoryContext = null
+            loadedHistoryBaseFollowupCount = 0
             currentHistoryRecordId = -1L
             currentQuestionText = ""
             lastValidBubbleAnswer = null
@@ -2622,11 +2927,12 @@ class FloatingQuizService : Service() {
                 autoClick = false
             )
         } else {
-            val sid = currentSessionId
-            if (sid.isNullOrBlank()) {
+            if (!hasFollowupContext()) {
                 dispatchCroppedSolve(jpegBytes, isFollowup = false, followupText = null, preserveCollapsed = preserveCollapsed)
                 return
             }
+            val sid = currentSessionId
+            val histCtx = if (sid.isNullOrBlank()) currentHistoryContext else null
             activeRequestIsFollowup = true
             activeFollowupUserText = followupText.orEmpty()
             activeFollowupKindLabel = if (followupText.isNullOrBlank()) "框选截屏补充" else "文字+框选追问"
@@ -2639,6 +2945,7 @@ class FloatingQuizService : Service() {
                 jpegPages = listOf(jpegBytes),
                 sessionId = sid,
                 followupText = followupText,
+                historyContext = histCtx,
                 closeSessionId = null,
                 initialStatus = "正在上传框选补充截图 ($kb KB)…",
                 preserveCollapsed = preserveCollapsed,
@@ -2705,7 +3012,7 @@ class FloatingQuizService : Service() {
         releaseForegroundForNewAction(forceCancelEvenIfTimedOut = false)
         paneModelPicker.visibility = View.GONE
 
-        val effFollowup = isFollowup && !currentSessionId.isNullOrBlank()
+        val effFollowup = isFollowup && hasFollowupContext()
         isScrollCapturing = true
         scrollCaptureRunId += 1
         val runId = scrollCaptureRunId
@@ -2937,6 +3244,8 @@ class FloatingQuizService : Service() {
         if (!isFu) {
             val prevSessionId = currentSessionId
             currentSessionId = null
+            currentHistoryContext = null
+            loadedHistoryBaseFollowupCount = 0
             currentHistoryRecordId = -1L
             currentQuestionText = ""
             lastValidBubbleAnswer = null
@@ -2964,10 +3273,11 @@ class FloatingQuizService : Service() {
                 autoClick = false
             )
         } else {
-            val sid = currentSessionId
-            if (sid.isNullOrBlank()) {
+            if (!hasFollowupContext()) {
                 return
             }
+            val sid = currentSessionId
+            val histCtx = if (sid.isNullOrBlank()) currentHistoryContext else null
             activeRequestIsFollowup = true
             activeFollowupUserText = fuText.orEmpty()
             activeFollowupKindLabel = when {
@@ -2985,6 +3295,7 @@ class FloatingQuizService : Service() {
                 jpegPages = pages,
                 sessionId = sid,
                 followupText = fuText,
+                historyContext = histCtx,
                 closeSessionId = null,
                 initialStatus = if (pages.size > 1) {
                     "正在上传 ${pages.size} 页滚屏补充截图 ($totalKb KB)…"
@@ -3027,6 +3338,7 @@ class FloatingQuizService : Service() {
         initialStatus: String,
         preserveCollapsed: Boolean,
         autoClick: Boolean,
+        historyContext: String? = null,
         overrideUnifiedModelId: String? = null,
         persistResultOnDone: Boolean = true,
         onAutoDone: ((SolveResult) -> Unit)? = null,
@@ -3037,7 +3349,8 @@ class FloatingQuizService : Service() {
         paneModelPicker.visibility = View.GONE
         showAnalyzing(initialStatus, preserveCollapsed = preserveCollapsed)
 
-        if (sessionId.isNullOrBlank() && jpegPages.isNotEmpty()) {
+        val isFu = !sessionId.isNullOrBlank() || !historyContext.isNullOrBlank()
+        if (!isFu && jpegPages.isNotEmpty()) {
             lastRequestFirstImage = jpegPages.first()
         }
 
@@ -3047,7 +3360,6 @@ class FloatingQuizService : Service() {
         val screenW = captureManager.displayWidth
         val screenH = captureManager.displayHeight
         val allowBg = prefs.allowBgContinueOnTimeout
-        val isFu = !sessionId.isNullOrBlank()
 
         val reqId = ++nextSolveRequestId
         val ctx = SolveRequestContext(
@@ -3055,6 +3367,7 @@ class FloatingQuizService : Service() {
             isFollowup = isFu,
             parentSessionId = sessionId,
             parentHistoryRecordId = if (isFu) currentHistoryRecordId else -1L,
+            parentBaseFollowupCount = if (isFu) loadedHistoryBaseFollowupCount else 0,
             parentQuestionText = if (isFu) currentQuestionText else "",
             parentTurnsSnapshot = if (isFu) ArrayList(sessionTurns) else emptyList(),
             followupKindLabel = if (isFu) activeFollowupKindLabel else "",
@@ -3142,9 +3455,7 @@ class FloatingQuizService : Service() {
                     if (!isForegroundOwner()) return@post
                     streamBuffer.append(deltaText)
                     if (paneAnalyzing.visibility == View.VISIBLE) {
-                        svStreamPreview.visibility = View.VISIBLE
-                        tvStreamPreview.text = streamBuffer.toString()
-                        svStreamPreview.post { svStreamPreview.fullScroll(ScrollView.FOCUS_DOWN) }
+                        scheduleStreamPreviewFlush()
                     } else if (ctx.hasSoftTimedOut && paneError.visibility == View.VISIBLE) {
                         tvErrorMsg.text = buildSoftTimeoutBanner(
                             ctx.softTimeoutElapsedSec,
@@ -3231,6 +3542,7 @@ class FloatingQuizService : Service() {
                         jpegPages = jpegPages,
                         sessionId = sessionId,
                         followupText = followupText,
+                        historyContext = historyContext,
                         closeSessionId = closeSessionId,
                         autoClick = autoClick,
                         screenWidth = screenW,
@@ -3259,6 +3571,7 @@ class FloatingQuizService : Service() {
                         jpegPages = jpegPages,
                         sessionId = sessionId,
                         followupText = followupText,
+                        historyContext = historyContext,
                         closeSessionId = closeSessionId,
                         allowTools = allowTools,
                         autoClick = autoClick,
@@ -3294,6 +3607,7 @@ class FloatingQuizService : Service() {
 
     private fun showAnalyzing(initialStatus: String, preserveCollapsed: Boolean) {
         hideTextFollowupInput()
+        cancelPendingStreamFlush()
         if (!preserveCollapsed) {
             setCollapsed(false)
         }
@@ -3302,10 +3616,12 @@ class FloatingQuizService : Service() {
         tvStageStatus.text = initialStatus
         tvStreamPreview.text = ""
         svStreamPreview.visibility = View.GONE
+        applyAdaptiveLayoutBounds()
         paneIdle.visibility = View.GONE
         paneAnalyzing.visibility = View.VISIBLE
         paneResult.visibility = View.GONE
         paneError.visibility = View.GONE
+        scheduleClampOverlayWithinScreen()
     }
 
     private fun handleSolveDone(
@@ -3316,22 +3632,20 @@ class FloatingQuizService : Service() {
     ) {
         if (res.sessionId.isNotBlank()) {
             currentSessionId = res.sessionId
+            currentHistoryContext = null
         }
         val effectiveUnifiedId = if (usedUnifiedModelId.startsWith(ProviderProfile.CUSTOM_PREFIX)) {
             usedUnifiedModelId
         } else {
             res.model.ifBlank { usedUnifiedModelId }
         }
-        val isFollowup = res.isFollowup && sessionTurns.isNotEmpty()
+        val isFollowup = (res.isFollowup || activeRequestIsFollowup) && sessionTurns.isNotEmpty()
         if (!isFollowup) {
             sessionTurns.clear()
+            loadedHistoryBaseFollowupCount = 0
             currentQuestionText = res.question
         } else if (res.question.isNotBlank()) {
-            currentQuestionText = if (currentQuestionText.isBlank()) {
-                res.question
-            } else {
-                "$currentQuestionText\n\n[补充题干]\n${res.question}"
-            }
+            currentQuestionText = HistoryQueryHelper.mergeQuestionText(currentQuestionText, res.question)
         }
 
         val turnIdx = if (isFollowup) sessionTurns.size + 1 else 1
@@ -3351,6 +3665,7 @@ class FloatingQuizService : Service() {
             )
         )
 
+        val totalFollowups = loadedHistoryBaseFollowupCount + (sessionTurns.size - 1).coerceAtLeast(0)
         val combinedExp = buildCombinedExplanationText()
         persistToLocalHistory(
             isFollowup = isFollowup,
@@ -3358,7 +3673,7 @@ class FloatingQuizService : Service() {
             effectiveUnifiedId = effectiveUnifiedId,
             combinedExp = combinedExp,
             questionText = currentQuestionText,
-            followupCount = (sessionTurns.size - 1).coerceAtLeast(0),
+            followupCount = totalFollowups,
             isAutoMode = isAutoMode,
             firstImageOverride = firstImageOverride
         )
@@ -3414,13 +3729,9 @@ class FloatingQuizService : Service() {
                 toolCallsUsed = res.toolCallsUsed
             )
         )
-        val combinedExp = buildCombinedExplanationFrom(mergedTurns)
-        val updatedQ = when {
-            res.question.isBlank() -> ctx.parentQuestionText
-            ctx.parentQuestionText.isBlank() -> res.question
-            else -> "${ctx.parentQuestionText}\n\n[补充题干]\n${res.question}"
-        }
-        val fuCount = (mergedTurns.size - 1).coerceAtLeast(1)
+        val combinedExp = buildCombinedExplanationFrom(mergedTurns, baseFollowupCount = ctx.parentBaseFollowupCount)
+        val updatedQ = HistoryQueryHelper.mergeQuestionText(ctx.parentQuestionText, res.question)
+        val fuCount = ctx.parentBaseFollowupCount + (mergedTurns.size - 1).coerceAtLeast(1)
         serviceScope.launch {
             try {
                 historyStore.updateFollowup(
@@ -3486,34 +3797,41 @@ class FloatingQuizService : Service() {
             showIdle()
             return
         }
+        cancelPendingStreamFlush()
         val bubble = lastValidBubbleAnswer
         if (bubble != null) {
             updateBubble(BubbleMode.ANSWER_GREEN, bubble)
         } else {
             updateBubble(BubbleMode.IDLE, "题")
         }
+        applyAdaptiveLayoutBounds()
         paneIdle.visibility = View.GONE
         paneAnalyzing.visibility = View.GONE
         paneResult.visibility = View.VISIBLE
         paneError.visibility = View.GONE
+        svResultBody.post { updateJumpSectionPill(svResultBody.scrollY) }
+        scheduleClampOverlayWithinScreen()
     }
 
     private fun renderResult(bridge: BridgeInfo?, combinedExp: String, scrollToBottom: Boolean) {
         val latest = sessionTurns.lastOrNull() ?: return
+        cancelPendingStreamFlush()
         tvFloatModel.text = "${prefs.activeShortLabelFor(latest.model)} ▾"
 
         val warmTag = if (latest.warmHit) "⚡" else ""
         val toolTag = if (latest.toolCallsUsed > 0) " · 🛠${latest.toolCallsUsed}" else ""
         tvDuration.text = String.format(Locale.US, "%s%.1fs%s", warmTag, latest.durationSeconds, toolTag)
 
-        if (sessionTurns.size > 1) {
-            tvTurnBadge.text = "追问${sessionTurns.size - 1}"
+        val totalFollowups = loadedHistoryBaseFollowupCount + (sessionTurns.size - 1).coerceAtLeast(0)
+        if (totalFollowups > 0) {
+            tvTurnBadge.text = "追问$totalFollowups"
             tvTurnBadge.visibility = View.VISIBLE
         } else {
             tvTurnBadge.visibility = View.GONE
         }
 
-        tvAnswer.text = latest.answer.ifBlank { "（详见解析）" }
+        val renderedAnswer = latest.answer.ifBlank { "（详见解析）" }
+        tvAnswer.text = renderedAnswer
         tvExplanation.text = combinedExp
 
         val bubbleAns = extractBubbleAnswer(latest.answer)
@@ -3538,32 +3856,43 @@ class FloatingQuizService : Service() {
 
         val usedRoute = prefs.resolveRoute(latest.model)
         tvBridgeStatus.text = when {
+            currentHistoryContext != null && sessionTurns.size == 1 ->
+                "📌 已载入历史记录 · 可直接文字/截屏/框选/滚屏继续追问"
             usedRoute is SolveRoute.CustomApi -> "✓ 直连 ${usedRoute.profile.name} · 已存本机历史记录"
             bridge == null -> "✓ 已存本机历史记录（未返回 Bridge 信息）"
             bridge.ok -> {
                 val noPart = if (bridge.questionNo > 0) "第${bridge.questionNo}题" else ""
-                val fuPart = if (sessionTurns.size > 1) " · 含${sessionTurns.size - 1}次追问" else ""
+                val fuPart = if (totalFollowups > 0) " · 含${totalFollowups}次追问" else ""
                 "✓ 已同步 logai Bridge: ${bridge.ref} ($noPart$fuPart) · 已存历史"
             }
             else -> "⚠ Bridge 归档失败（已存本机历史与服务端留档）: ${bridge.error}"
         }
 
-        svExplanation.post {
-            if (scrollToBottom) {
-                svExplanation.fullScroll(ScrollView.FOCUS_DOWN)
-            } else {
-                svExplanation.scrollTo(0, 0)
-            }
-        }
+        applyAdaptiveLayoutBounds()
         paneIdle.visibility = View.GONE
         paneAnalyzing.visibility = View.GONE
         paneResult.visibility = View.VISIBLE
         paneError.visibility = View.GONE
+
+        val answerIsLong = OverlayLayoutBudget.isLongAnswer(renderedAnswer)
+        svResultBody.post {
+            if (scrollToBottom && !answerIsLong) {
+                svResultBody.fullScroll(ScrollView.FOCUS_DOWN)
+            } else {
+                svResultBody.scrollTo(0, 0)
+            }
+            updateJumpSectionPill(svResultBody.scrollY)
+            scheduleClampOverlayWithinScreen()
+        }
     }
 
-    private fun buildCombinedExplanationText(): String = buildCombinedExplanationFrom(sessionTurns)
+    private fun buildCombinedExplanationText(): String =
+        buildCombinedExplanationFrom(sessionTurns, baseFollowupCount = loadedHistoryBaseFollowupCount)
 
-    private fun buildCombinedExplanationFrom(turns: List<TurnRecord>): String {
+    private fun buildCombinedExplanationFrom(
+        turns: List<TurnRecord>,
+        baseFollowupCount: Int = 0
+    ): String {
         if (turns.isEmpty()) return ""
         val sb = StringBuilder()
         turns.forEachIndexed { idx, turn ->
@@ -3572,7 +3901,7 @@ class FloatingQuizService : Service() {
                 sb.append(body)
             } else {
                 sb.append("\n\n──────────────\n")
-                sb.append("▸ 追问 $idx（${turn.kindLabel} · ${prefs.activeShortLabelFor(turn.model)}）\n")
+                sb.append("▸ 追问 ${baseFollowupCount + idx}（${turn.kindLabel} · ${prefs.activeShortLabelFor(turn.model)}）\n")
                 if (turn.userText.isNotBlank()) {
                     sb.append("问：${turn.userText}\n")
                 }
@@ -3585,6 +3914,90 @@ class FloatingQuizService : Service() {
         return sb.toString()
     }
 
+    private fun loadHistoryRecordInternal(rec: HistoryRecord) {
+        mainHandler.post {
+            if (rootView == null) return@post
+            if (isAutoPilotRunning) {
+                stopAutoPilot(reason = null, restoreOverlays = true)
+            }
+            if (isScrollCapturing) {
+                abortScrollCapture(restoreOverlays = true)
+            }
+            if (isRegionCropping) {
+                abortRegionCrop(restoreOverlays = true)
+            }
+            releaseForegroundForNewAction(forceCancelEvenIfTimedOut = false)
+            hideTextFollowupInput()
+
+            val prevSid = currentSessionId
+            if (!prevSid.isNullOrBlank()) {
+                directClient.closeSession(prevSid)
+                if (prefs.isSelfHostedConfigured()) {
+                    val url = prefs.serverUrl
+                    val token = prefs.apiToken
+                    serviceScope.launch {
+                        apiClient.closeSession(url, token, prevSid)
+                    }
+                }
+            }
+
+            currentSessionId = null
+            currentHistoryRecordId = rec.id
+            loadedHistoryBaseFollowupCount = rec.followupCount.coerceAtLeast(0)
+            currentQuestionText = rec.question
+            currentHistoryContext = HistoryQueryHelper.buildHistoryContext(
+                question = rec.question,
+                answer = rec.answer,
+                explanation = rec.explanation
+            )
+            lastValidBubbleAnswer = extractBubbleAnswer(rec.answer)
+
+            activeRequestIsFollowup = false
+            activeFollowupKindLabel = ""
+            activeFollowupUserText = ""
+            lastFailedFollowupText = null
+            lastFailedFollowupHadImage = false
+            lastFailedWasScroll = false
+            lastFailedWasCrop = false
+
+            val displayModel = rec.modelId.ifBlank { prefs.selectedUnifiedModelId }
+            sessionTurns.clear()
+            sessionTurns.add(
+                TurnRecord(
+                    turnIndex = 1,
+                    kindLabel = "历史原题",
+                    userText = "",
+                    model = displayModel,
+                    question = rec.question,
+                    answer = rec.answer,
+                    explanation = rec.explanation,
+                    rawText = rec.explanation,
+                    durationSeconds = 0.0,
+                    warmHit = false,
+                    toolCallsUsed = 0
+                )
+            )
+
+            setCollapsed(false)
+            val bridge = if (rec.bridgeRef.isNotBlank()) {
+                BridgeInfo(
+                    ok = true,
+                    ref = rec.bridgeRef,
+                    shortRef = "",
+                    name = "",
+                    contentUrl = "",
+                    questionNo = 0,
+                    error = ""
+                )
+            } else {
+                null
+            }
+            renderResult(bridge = bridge, combinedExp = rec.explanation, scrollToBottom = false)
+            tvFloatModel.text = "${prefs.activeShortLabelFor(prefs.getActiveModelId())} ▾"
+            tvDuration.text = "历史记录"
+        }
+    }
+
     private fun buildSoftTimeoutBanner(elapsedSec: Int, liveStatus: String? = null): String {
         val base = "⏱ 答题已超过 ${elapsedSec}s，仍在后台继续运行中…\n" +
             "完成后会自动写入完整历史；若未点击「重试」，出结果后将自动显示在此界面。"
@@ -3594,6 +4007,7 @@ class FloatingQuizService : Service() {
 
     private fun showSoftTimeoutError(elapsedSec: Int, message: String, canReturnResult: Boolean) {
         hideTextFollowupInput()
+        cancelPendingStreamFlush()
         updateBubble(BubbleMode.BUSY, "⏳")
         tvErrorMsg.setTextColor(0xFFFDE68A.toInt())
         tvErrorMsg.text = if (message.contains("后台继续运行")) {
@@ -3603,14 +4017,18 @@ class FloatingQuizService : Service() {
         }
         btnErrorBack.text = if (canReturnResult) "返回原题" else "返回"
         btnErrorRetry.text = if (canReturnResult) "重试追问" else "重试截屏答题"
+        applyAdaptiveLayoutBounds()
         paneIdle.visibility = View.GONE
         paneAnalyzing.visibility = View.GONE
         paneResult.visibility = View.GONE
         paneError.visibility = View.VISIBLE
+        svErrorMsg.post { svErrorMsg.scrollTo(0, 0) }
+        scheduleClampOverlayWithinScreen()
     }
 
     private fun showError(msg: String, reauth: Boolean, canReturnResult: Boolean) {
         hideTextFollowupInput()
+        cancelPendingStreamFlush()
         updateBubble(BubbleMode.IDLE, "!")
         tvErrorMsg.setTextColor(0xFFFCA5A5.toInt())
         tvErrorMsg.text = msg
@@ -3620,16 +4038,23 @@ class FloatingQuizService : Service() {
             canReturnResult -> "重试追问"
             else -> "重试截屏答题"
         }
+        applyAdaptiveLayoutBounds()
         paneIdle.visibility = View.GONE
         paneAnalyzing.visibility = View.GONE
         paneResult.visibility = View.GONE
         paneError.visibility = View.VISIBLE
+        svErrorMsg.post { svErrorMsg.scrollTo(0, 0) }
+        scheduleClampOverlayWithinScreen()
     }
 
     private fun setTemporarilyHiddenInternal(hidden: Boolean) {
         mainHandler.post {
             if (isScrollCapturing || isAutoPilotRunning || isRegionCropping) return@post
             rootView?.visibility = if (hidden) View.GONE else View.VISIBLE
+            if (!hidden && !isCollapsed) {
+                applyAdaptiveLayoutBounds()
+                scheduleClampOverlayWithinScreen()
+            }
             quickDockView?.visibility = if (hidden || !prefs.showQuickDock || prefs.quickDockVisibleCount() <= 0) {
                 View.GONE
             } else {
@@ -3712,6 +4137,7 @@ class FloatingQuizService : Service() {
         private const val AUTO_PAGE_TURN_RETRIES = 2
         private const val DIRECT_SOFT_TIMEOUT_SEC = 150
         private const val BG_HARD_TIMEOUT_MS = 900_000
+        private const val STREAM_PREVIEW_FLUSH_INTERVAL_MS = 80L
 
         @Volatile
         var isRunning: Boolean = false
@@ -3733,6 +4159,12 @@ class FloatingQuizService : Service() {
 
         fun refreshModelList() {
             activeInstance?.refreshModelListInternal()
+        }
+
+        fun loadHistoryRecord(record: HistoryRecord): Boolean {
+            val inst = activeInstance ?: return false
+            inst.loadHistoryRecordInternal(record)
+            return true
         }
 
         private val PREFIX_STRIP_RE = Regex("^(?:答案|正确答案|最终答案|选|选择|选项)\\s*[:：为是]?\\s*")

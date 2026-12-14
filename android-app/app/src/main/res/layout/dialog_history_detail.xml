@@ -1,155 +1,393 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:background="#0F172A"
+    android:orientation="vertical"
     android:padding="14dp">
 
+    <!-- Pinned Header Meta + Star + Quick Jump -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="vertical">
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
 
         <TextView
             android:id="@+id/tvDetailMeta"
-            android:layout_width="match_parent"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
+            android:layout_weight="1"
             android:text=""
             android:textColor="#94A3B8"
             android:textSize="11.5sp" />
 
-        <ImageView
-            android:id="@+id/ivDetailThumb"
-            android:layout_width="match_parent"
-            android:layout_height="180dp"
-            android:layout_marginTop="8dp"
-            android:background="#1E293B"
-            android:contentDescription="题目截图"
-            android:scaleType="fitCenter"
+        <TextView
+            android:id="@+id/btnDetailStar"
+            android:layout_width="28dp"
+            android:layout_height="26dp"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_pill_model_item"
+            android:gravity="center"
+            android:text="☆"
+            android:textColor="#94A3B8"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/btnDetailJumpExp"
+            android:layout_width="wrap_content"
+            android:layout_height="26dp"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_pill_model_item"
+            android:gravity="center"
+            android:paddingHorizontal="8dp"
+            android:text="↓ 解析"
+            android:textColor="#93C5FD"
+            android:textSize="11sp"
+            android:textStyle="bold"
             android:visibility="gone" />
+    </LinearLayout>
+
+    <!-- Scrollable Detail Content (Adaptive Max Height) -->
+    <com.snapquiz.app.MaxHeightScrollView
+        android:id="@+id/svHistoryDetailBody"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:fadeScrollbars="false"
+        android:overScrollMode="ifContentScrolls"
+        android:scrollbarSize="3dp"
+        android:scrollbarStyle="outsideOverlay"
+        android:scrollbarThumbVertical="@drawable/bg_scrollbar_thumb"
+        android:scrollbars="vertical">
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:background="@drawable/bg_answer_box"
-            android:orientation="vertical"
-            android:padding="10dp">
+            android:orientation="vertical">
 
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="【答案】（长按可划选复制）"
-                android:textColor="#4ADE80"
-                android:textSize="12sp"
-                android:textStyle="bold" />
+            <ImageView
+                android:id="@+id/ivDetailThumb"
+                android:layout_width="match_parent"
+                android:layout_height="170dp"
+                android:layout_marginBottom="10dp"
+                android:background="#1E293B"
+                android:contentDescription="题目截图"
+                android:scaleType="fitCenter"
+                android:visibility="gone" />
 
-            <TextView
-                android:id="@+id/tvDetailAnswer"
+            <LinearLayout
+                android:id="@+id/boxDetailAnswer"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:textColor="#FFFFFF"
-                android:textIsSelectable="true"
-                android:textSize="15sp"
-                android:textStyle="bold" />
-        </LinearLayout>
+                android:background="@drawable/bg_answer_box"
+                android:orientation="vertical"
+                android:padding="10dp">
 
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:background="@drawable/bg_section"
-            android:orientation="vertical"
-            android:padding="10dp">
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="【答案】（长按可划选复制）"
+                    android:textColor="#4ADE80"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
 
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="【解析与追问】"
-                android:textColor="#38BDF8"
-                android:textSize="12sp"
-                android:textStyle="bold" />
+                <TextView
+                    android:id="@+id/tvDetailAnswer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:breakStrategy="simple"
+                    android:hyphenationFrequency="none"
+                    android:lineSpacingMultiplier="1.25"
+                    android:textColor="#FFFFFF"
+                    android:textIsSelectable="true"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
 
-            <TextView
-                android:id="@+id/tvDetailExplanation"
+            <LinearLayout
+                android:id="@+id/boxDetailExplanation"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:lineSpacingMultiplier="1.35"
-                android:textColor="#E2E8F0"
-                android:textIsSelectable="true"
-                android:textSize="13sp" />
-        </LinearLayout>
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_section"
+                android:orientation="vertical"
+                android:padding="10dp">
 
-        <LinearLayout
-            android:id="@+id/boxDetailQuestion"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:background="@drawable/bg_section"
-            android:orientation="vertical"
-            android:padding="10dp">
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="【解析与追问】"
+                    android:textColor="#38BDF8"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
 
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="【题干】"
-                android:textColor="#94A3B8"
-                android:textSize="12sp"
-                android:textStyle="bold" />
+                <TextView
+                    android:id="@+id/tvDetailExplanation"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:breakStrategy="simple"
+                    android:hyphenationFrequency="none"
+                    android:lineSpacingMultiplier="1.35"
+                    android:textColor="#E2E8F0"
+                    android:textIsSelectable="true"
+                    android:textSize="13sp" />
+            </LinearLayout>
 
-            <TextView
-                android:id="@+id/tvDetailQuestion"
+            <LinearLayout
+                android:id="@+id/boxDetailQuestion"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:lineSpacingMultiplier="1.3"
-                android:textColor="#CBD5E1"
-                android:textIsSelectable="true"
-                android:textSize="12.5sp" />
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_section"
+                android:orientation="vertical"
+                android:padding="10dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="【题干】"
+                    android:textColor="#94A3B8"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvDetailQuestion"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:breakStrategy="simple"
+                    android:hyphenationFrequency="none"
+                    android:lineSpacingMultiplier="1.3"
+                    android:textColor="#CBD5E1"
+                    android:textIsSelectable="true"
+                    android:textSize="12.5sp" />
+            </LinearLayout>
         </LinearLayout>
+    </com.snapquiz.app.MaxHeightScrollView>
+
+    <!-- Collapsible Inline History Follow-Up Composer & Live Stream Panel -->
+    <LinearLayout
+        android:id="@+id/paneDetailFollowup"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:background="@drawable/bg_section"
+        android:orientation="vertical"
+        android:padding="9dp"
+        android:visibility="gone">
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
+            android:gravity="center_vertical"
             android:orientation="horizontal">
 
             <TextView
-                android:id="@+id/btnDetailCopyAns"
                 android:layout_width="0dp"
-                android:layout_height="34dp"
+                android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:background="@drawable/bg_btn_secondary"
-                android:gravity="center"
-                android:text="复制答案"
-                android:textColor="#86EFAC"
-                android:textSize="12sp" />
-
-            <TextView
-                android:id="@+id/btnDetailCopyAll"
-                android:layout_width="0dp"
-                android:layout_height="34dp"
-                android:layout_marginStart="6dp"
-                android:layout_weight="1"
-                android:background="@drawable/bg_btn_primary"
-                android:gravity="center"
-                android:text="复制全部"
-                android:textColor="#FFFFFF"
-                android:textSize="12sp"
+                android:text="继续追问此历史题（自动续接上下文）"
+                android:textColor="#93C5FD"
+                android:textSize="11.5sp"
                 android:textStyle="bold" />
 
             <TextView
-                android:id="@+id/btnDetailDelete"
-                android:layout_width="64dp"
-                android:layout_height="34dp"
-                android:layout_marginStart="6dp"
-                android:background="@drawable/bg_btn_danger"
+                android:id="@+id/tvDetailModelPill"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_badge_model"
+                android:paddingHorizontal="8dp"
+                android:paddingVertical="2dp"
+                android:text="Neon中 ▾"
+                android:textColor="#EFF6FF"
+                android:textSize="10.5sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Live Progress / Stream Preview while requesting -->
+        <LinearLayout
+            android:id="@+id/paneDetailFollowupLive"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="7dp"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <ProgressBar
+                    android:layout_width="15dp"
+                    android:layout_height="15dp"
+                    android:indeterminate="true" />
+
+                <TextView
+                    android:id="@+id/tvDetailFollowupStatus"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:text="正在发送追问…"
+                    android:textColor="#38BDF8"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <com.snapquiz.app.MaxHeightScrollView
+                android:id="@+id/svDetailFollowupPreview"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="5dp"
+                android:background="#0B1220"
+                android:fadeScrollbars="false"
+                android:padding="7dp"
+                android:scrollbarSize="3dp"
+                android:scrollbarThumbVertical="@drawable/bg_scrollbar_thumb"
+                android:scrollbars="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/tvDetailFollowupPreview"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:breakStrategy="simple"
+                    android:hyphenationFrequency="none"
+                    android:lineSpacingMultiplier="1.25"
+                    android:textColor="#CBD5E1"
+                    android:textSize="12sp" />
+            </com.snapquiz.app.MaxHeightScrollView>
+        </LinearLayout>
+
+        <EditText
+            android:id="@+id/etDetailFollowupInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="7dp"
+            android:background="@drawable/bg_input"
+            android:gravity="top|start"
+            android:hint="输入追问内容（如：第2步为什么成立？/ 换一种解法）"
+            android:imeOptions="actionSend"
+            android:inputType="textMultiLine|textCapSentences"
+            android:maxLines="3"
+            android:minHeight="40dp"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="8dp"
+            android:textColor="#F8FAFC"
+            android:textColorHint="#64748B"
+            android:textSize="12.5sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="end|center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/btnDetailFollowupCancel"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:background="@drawable/bg_btn_secondary"
                 android:gravity="center"
-                android:text="删除"
-                android:textColor="#FEE2E2"
-                android:textSize="12sp" />
+                android:paddingHorizontal="12dp"
+                android:text="收起"
+                android:textColor="#E2E8F0"
+                android:textSize="11.5sp" />
+
+            <TextView
+                android:id="@+id/btnDetailFollowupSend"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_btn_primary"
+                android:gravity="center"
+                android:paddingHorizontal="14dp"
+                android:text="发送追问"
+                android:textColor="#FFFFFF"
+                android:textSize="11.5sp"
+                android:textStyle="bold" />
         </LinearLayout>
     </LinearLayout>
-</ScrollView>
+
+    <!-- Permanently Pinned Primary Follow-Up / Load-to-Overlay Row -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/btnDetailFollowupToggle"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_btn_primary"
+            android:gravity="center"
+            android:text="💬 追问此题"
+            android:textColor="#FFFFFF"
+            android:textSize="12.5sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnDetailLoadOverlay"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_marginStart="6dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_btn_next"
+            android:gravity="center"
+            android:text="📌 载入悬浮窗"
+            android:textColor="#FFFFFF"
+            android:textSize="12.5sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <!-- Permanently Pinned Utility Actions -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="7dp"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/btnDetailCopyAns"
+            android:layout_width="0dp"
+            android:layout_height="33dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_btn_secondary"
+            android:gravity="center"
+            android:text="复制答案"
+            android:textColor="#86EFAC"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/btnDetailCopyAll"
+            android:layout_width="0dp"
+            android:layout_height="33dp"
+            android:layout_marginStart="6dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_btn_secondary"
+            android:gravity="center"
+            android:text="复制全部"
+            android:textColor="#E0F2FE"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/btnDetailDelete"
+            android:layout_width="64dp"
+            android:layout_height="33dp"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_btn_danger"
+            android:gravity="center"
+            android:text="删除"
+            android:textColor="#FEE2E2"
+            android:textSize="12sp" />
+    </LinearLayout>
+</LinearLayout>

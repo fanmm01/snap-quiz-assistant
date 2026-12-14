@@ -268,6 +268,7 @@ class ApiClient {
         jpegPages: List<ByteArray> = emptyList(),
         sessionId: String? = null,
         followupText: String? = null,
+        historyContext: String? = null,
         closeSessionId: String? = null,
         allowTools: Boolean = true,
         autoClick: Boolean = false,
@@ -309,6 +310,9 @@ class ApiClient {
         }
         if (!followupText.isNullOrBlank()) {
             fields["followup_text"] = followupText.trim()
+        }
+        if (!historyContext.isNullOrBlank()) {
+            fields["history_context"] = historyContext.trim()
         }
         if (!closeSessionId.isNullOrBlank()) {
             fields["close_session_id"] = closeSessionId.trim()

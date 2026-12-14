@@ -58,7 +58,7 @@ async def handle_health(request: web.Request) -> web.Response:
         {
             "status": "ok",
             "service": "snap-quiz-server",
-            "version": "1.5.6",
+            "version": "1.6.0",
             "default_model": cfg.default_model,
             "allowed_models": list(cfg.allowed_models),
             "tool_policy": cfg.tool_policy,
@@ -206,6 +206,7 @@ async def _parse_solve_multipart(
     extra_prompt = ""
     session_id = ""
     followup_text = ""
+    history_context = ""
     close_session_id = ""
     allow_tools: Optional[bool] = None
     auto_click = False
@@ -217,7 +218,7 @@ async def _parse_solve_multipart(
     continue_on_timeout = False
 
     def _apply_field(name: str, val: str) -> None:
-        nonlocal model, extra_prompt, session_id, followup_text, close_session_id
+        nonlocal model, extra_prompt, session_id, followup_text, history_context, close_session_id
         nonlocal allow_tools, auto_click, screen_width, screen_height, bridge_group_id, bridge_mode, stream, continue_on_timeout
         if name == "model":
             if val.strip():
@@ -228,6 +229,8 @@ async def _parse_solve_multipart(
             session_id = val.strip()[:64]
         elif name == "followup_text":
             followup_text = val.strip()[:2000]
+        elif name == "history_context":
+            history_context = val.strip()[:16000]
         elif name == "close_session_id":
             close_session_id = val.strip()[:64]
         elif name == "allow_tools":
@@ -321,6 +324,7 @@ async def _parse_solve_multipart(
                 "extra_prompt",
                 "session_id",
                 "followup_text",
+                "history_context",
                 "close_session_id",
                 "allow_tools",
                 "auto_click",
@@ -357,7 +361,7 @@ async def _parse_solve_multipart(
             content_type="application/json",
         )
 
-    if not images and not (session_id and followup_text):
+    if not images and not ((session_id or history_context) and followup_text):
         raise web.HTTPBadRequest(
             text=json.dumps(
                 {"status": "error", "error": "缺少 image 文件字段或追问文字内容"},
@@ -395,6 +399,7 @@ async def _parse_solve_multipart(
         "extra_prompt": extra_prompt,
         "session_id": session_id,
         "followup_text": followup_text,
+        "history_context": history_context,
         "close_session_id": close_session_id,
         "allow_tools": allow_tools,
         "auto_click": auto_click,
@@ -477,13 +482,14 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
 
     total_bytes = sum(len(b) for b in parsed["images"])
     logger.info(
-        "solve start remote=%s model=%s imgs=%d bytes=%d followup=%s sid=%s tools=%s stream=%s",
+        "solve start remote=%s model=%s imgs=%d bytes=%d followup=%s sid=%s hist_ctx=%d tools=%s stream=%s",
         request.remote,
         parsed["model"],
         len(parsed["images"]),
         total_bytes,
-        bool(parsed["session_id"]),
+        bool(parsed["session_id"] or parsed["history_context"]),
         parsed["session_id"][:8] if parsed["session_id"] else "-",
+        len(parsed["history_context"]),
         parsed["allow_tools"],
         parsed["stream"],
     )
@@ -498,6 +504,7 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
                 extra_prompt=parsed["extra_prompt"],
                 session_id=parsed["session_id"],
                 followup_text=parsed["followup_text"],
+                history_context=parsed["history_context"],
                 close_session_id=parsed["close_session_id"],
                 allow_tools=parsed["allow_tools"],
                 auto_click=parsed["auto_click"],
@@ -634,6 +641,7 @@ async def handle_solve(request: web.Request) -> web.StreamResponse:
         extra_prompt=parsed["extra_prompt"],
         session_id=parsed["session_id"],
         followup_text=parsed["followup_text"],
+        history_context=parsed["history_context"],
         close_session_id=parsed["close_session_id"],
         allow_tools=parsed["allow_tools"],
         auto_click=parsed["auto_click"],

@@ -202,6 +202,7 @@ class QuizRunner:
         images: Optional[List[bytes]] = None,
         session_id: str = "",
         followup_text: str = "",
+        history_context: str = "",
         close_session_id: str = "",
         allow_tools: Optional[bool] = None,
         auto_click: bool = False,
@@ -225,7 +226,10 @@ class QuizRunner:
             await self.close_session(clean_close)
 
         clean_followup = (followup_text or "").strip()
-        is_followup = bool(clean_sid)
+        clean_history_ctx = (history_context or "").strip()[:16000]
+        is_followup = bool(clean_sid) or bool(clean_history_ctx)
+        if is_followup and not clean_sid:
+            clean_sid = uuid.uuid4().hex[:16]
 
         if not is_followup:
             if not eff_images:
@@ -351,12 +355,18 @@ class QuizRunner:
                 existing.work_dir = None
 
         if not used_native:
-            # Cross-engine switch, tool-policy change, base-model switch, busy primary lock, or expired native session
+            # Cross-engine switch, tool-policy change, base-model switch, busy primary lock,
+            # expired native session, or history-record follow-up continuation
             context_prefix = ""
             if existing is not None:
                 context_prefix = build_cross_engine_context(existing.history)
                 if not target_engine.lock.locked():
                     await self._close_native(existing)
+            elif clean_history_ctx:
+                context_prefix = (
+                    "[历史搜题记录上下文（用户正在对既往历史题目继续追问）]\n"
+                    f"{clean_history_ctx}"
+                )
             prompt_text = followup_instructions(
                 image_count=img_n,
                 followup_text=clean_followup,
@@ -396,6 +406,17 @@ class QuizRunner:
         async with self._session_lock:
             sess = self._sessions.get(clean_sid)
             if sess is None:
+                initial_history: List[Dict[str, str]] = []
+                if clean_history_ctx:
+                    initial_history.append(
+                        {
+                            "kind": "历史原题",
+                            "user_text": "",
+                            "question": clean_history_ctx[:3200],
+                            "answer": "",
+                            "explanation": "",
+                        }
+                    )
                 sess = QuizSession(
                     session_id=clean_sid,
                     engine_name=target_engine_name,
@@ -405,6 +426,7 @@ class QuizRunner:
                     allow_tools=eff_allow_tools,
                     turn_count=2,
                     last_used=time.monotonic(),
+                    history=initial_history,
                 )
                 self._sessions[clean_sid] = sess
             else:

@@ -128,17 +128,75 @@ class QuizHistoryStore(context: Context) : SQLiteOpenHelper(
         writableDatabase.update(TABLE, cv, "id = ?", arrayOf(recordId.toString()))
     }
 
-    fun query(keyword: String = "", starredOnly: Boolean = false, limit: Int = 300): List<HistoryRecord> {
+    fun getById(id: Long): HistoryRecord? {
+        if (id <= 0L) return null
+        readableDatabase.query(
+            TABLE,
+            null,
+            "id = ?",
+            arrayOf(id.toString()),
+            null,
+            null,
+            null,
+            "1"
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            return readRecord(c)
+        }
+    }
+
+    fun distinctModelLabels(limit: Int = 40): List<String> {
+        val out = ArrayList<String>()
+        readableDatabase.rawQuery(
+            "SELECT DISTINCT model_label FROM $TABLE WHERE model_label != '' ORDER BY updated_at DESC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val lbl = c.getString(0)?.trim().orEmpty()
+                if (lbl.isNotEmpty() && !out.contains(lbl)) {
+                    out.add(lbl)
+                }
+            }
+        }
+        return out
+    }
+
+    fun query(
+        keyword: String = "",
+        starredOnly: Boolean = false,
+        hasFollowupOnly: Boolean = false,
+        autoModeOnly: Boolean = false,
+        sinceTimestampMs: Long = 0L,
+        modelFilter: String = "",
+        limit: Int = 300
+    ): List<HistoryRecord> {
         val whereParts = ArrayList<String>()
         val args = ArrayList<String>()
         if (starredOnly) {
             whereParts.add("is_starred = 1")
         }
-        val kw = keyword.trim()
-        if (kw.isNotEmpty()) {
-            whereParts.add("(question LIKE ? OR answer LIKE ? OR explanation LIKE ? OR model_label LIKE ?)")
-            val pat = "%$kw%"
-            args.add(pat); args.add(pat); args.add(pat); args.add(pat)
+        if (hasFollowupOnly) {
+            whereParts.add("followup_count > 0")
+        }
+        if (autoModeOnly) {
+            whereParts.add("is_auto = 1")
+        }
+        if (sinceTimestampMs > 0L) {
+            whereParts.add("updated_at >= ?")
+            args.add(sinceTimestampMs.toString())
+        }
+        val mf = modelFilter.trim()
+        if (mf.isNotEmpty()) {
+            whereParts.add("model_label = ?")
+            args.add(mf)
+        }
+        val tokens = HistoryQueryHelper.tokenizeKeywords(keyword)
+        for (tok in tokens) {
+            whereParts.add(
+                "(question LIKE ? OR answer LIKE ? OR explanation LIKE ? OR model_label LIKE ? OR provider_name LIKE ? OR bridge_ref LIKE ?)"
+            )
+            val pat = "%$tok%"
+            repeat(6) { args.add(pat) }
         }
         val selection = if (whereParts.isEmpty()) null else whereParts.joinToString(" AND ")
         val out = ArrayList<HistoryRecord>()
@@ -153,27 +211,29 @@ class QuizHistoryStore(context: Context) : SQLiteOpenHelper(
             limit.toString()
         ).use { c ->
             while (c.moveToNext()) {
-                out.add(
-                    HistoryRecord(
-                        id = c.getLong(c.getColumnIndexOrThrow("id")),
-                        createdAt = c.getLong(c.getColumnIndexOrThrow("created_at")),
-                        updatedAt = c.getLong(c.getColumnIndexOrThrow("updated_at")),
-                        providerName = c.getString(c.getColumnIndexOrThrow("provider_name")),
-                        modelId = c.getString(c.getColumnIndexOrThrow("model_id")),
-                        modelLabel = c.getString(c.getColumnIndexOrThrow("model_label")),
-                        question = c.getString(c.getColumnIndexOrThrow("question")),
-                        answer = c.getString(c.getColumnIndexOrThrow("answer")),
-                        explanation = c.getString(c.getColumnIndexOrThrow("explanation")),
-                        followupCount = c.getInt(c.getColumnIndexOrThrow("followup_count")),
-                        thumbnailPath = c.getString(c.getColumnIndexOrThrow("thumbnail_path")),
-                        bridgeRef = c.getString(c.getColumnIndexOrThrow("bridge_ref")),
-                        isAutoMode = c.getInt(c.getColumnIndexOrThrow("is_auto")) == 1,
-                        isStarred = c.getInt(c.getColumnIndexOrThrow("is_starred")) == 1
-                    )
-                )
+                out.add(readRecord(c))
             }
         }
         return out
+    }
+
+    private fun readRecord(c: android.database.Cursor): HistoryRecord {
+        return HistoryRecord(
+            id = c.getLong(c.getColumnIndexOrThrow("id")),
+            createdAt = c.getLong(c.getColumnIndexOrThrow("created_at")),
+            updatedAt = c.getLong(c.getColumnIndexOrThrow("updated_at")),
+            providerName = c.getString(c.getColumnIndexOrThrow("provider_name")),
+            modelId = c.getString(c.getColumnIndexOrThrow("model_id")),
+            modelLabel = c.getString(c.getColumnIndexOrThrow("model_label")),
+            question = c.getString(c.getColumnIndexOrThrow("question")),
+            answer = c.getString(c.getColumnIndexOrThrow("answer")),
+            explanation = c.getString(c.getColumnIndexOrThrow("explanation")),
+            followupCount = c.getInt(c.getColumnIndexOrThrow("followup_count")),
+            thumbnailPath = c.getString(c.getColumnIndexOrThrow("thumbnail_path")),
+            bridgeRef = c.getString(c.getColumnIndexOrThrow("bridge_ref")),
+            isAutoMode = c.getInt(c.getColumnIndexOrThrow("is_auto")) == 1,
+            isStarred = c.getInt(c.getColumnIndexOrThrow("is_starred")) == 1
+        )
     }
 
     fun toggleStar(id: Long): Boolean {

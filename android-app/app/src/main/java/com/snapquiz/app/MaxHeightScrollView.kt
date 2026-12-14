@@ -11,9 +11,23 @@ class MaxHeightScrollView @JvmOverloads constructor(
 ) : ScrollView(context, attrs, defStyleAttr) {
 
     var maxHeightPx: Int = (220 * context.resources.displayMetrics.density).toInt()
+        set(value) {
+            val safe = value.coerceAtLeast(1)
+            if (field != safe) {
+                field = safe
+                requestLayout()
+            }
+        }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val capped = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+        val parentMode = MeasureSpec.getMode(heightMeasureSpec)
+        val parentSize = MeasureSpec.getSize(heightMeasureSpec)
+        val effectiveMax = if (parentMode != MeasureSpec.UNSPECIFIED && parentSize > 0) {
+            minOf(maxHeightPx, parentSize)
+        } else {
+            maxHeightPx
+        }
+        val capped = MeasureSpec.makeMeasureSpec(effectiveMax, MeasureSpec.AT_MOST)
         super.onMeasure(widthMeasureSpec, capped)
     }
 }

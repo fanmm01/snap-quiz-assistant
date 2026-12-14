@@ -213,6 +213,7 @@ class SolveTaskManager:
             extra_prompt=parsed["extra_prompt"],
             session_id=parsed["session_id"],
             followup_text=parsed["followup_text"],
+            history_context=parsed.get("history_context", ""),
             close_session_id=parsed["close_session_id"],
             allow_tools=parsed["allow_tools"],
             auto_click=parsed["auto_click"],

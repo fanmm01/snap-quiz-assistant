@@ -226,6 +226,7 @@ class DirectApiClient {
         jpegPages: List<ByteArray>,
         sessionId: String?,
         followupText: String?,
+        historyContext: String? = null,
         closeSessionId: String?,
         autoClick: Boolean,
         screenWidth: Int,
@@ -245,9 +246,20 @@ class DirectApiClient {
             sessions.remove(closeSessionId)
         }
 
-        val isFollowup = !sessionId.isNullOrBlank()
-        val effSid = if (isFollowup) sessionId!! else "direct_" + UUID.randomUUID().toString().replace("-", "").take(12)
-        val priorTurns = if (isFollowup) sessions[effSid]?.toList().orEmpty() else emptyList()
+        val cleanHistoryCtx = historyContext?.trim().orEmpty()
+        val isFollowup = !sessionId.isNullOrBlank() || cleanHistoryCtx.isNotEmpty()
+        val effSid = if (!sessionId.isNullOrBlank()) sessionId else "direct_" + UUID.randomUUID().toString().replace("-", "").take(12)
+        val existingTurns = if (!sessionId.isNullOrBlank()) sessions[effSid]?.toList().orEmpty() else emptyList()
+        val priorTurns = if (existingTurns.isNotEmpty()) {
+            existingTurns
+        } else if (cleanHistoryCtx.isNotEmpty()) {
+            listOf(
+                DirectTurn("user", "[历史搜题记录上下文（用户正在对既往历史题目继续追问）]\n$cleanHistoryCtx"),
+                DirectTurn("assistant", "已完整了解该历史题目与先前解答，请提出你的追问。")
+            )
+        } else {
+            emptyList()
+        }
 
         val b64Images = jpegPages.map { Base64.encodeToString(it, Base64.NO_WRAP) }
         val promptText = if (isFollowup) {
