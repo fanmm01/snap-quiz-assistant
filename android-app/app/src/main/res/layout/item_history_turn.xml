@@ -1,0 +1,149 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/turnCardRoot"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:layout_marginTop="8dp"
+    android:background="@drawable/bg_followup_turn_card"
+    android:orientation="vertical"
+    android:padding="11dp">
+
+    <!-- Turn Header -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/tvTurnCardBadge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_pill_model_active"
+            android:paddingHorizontal="7dp"
+            android:paddingVertical="2dp"
+            android:text="▸ 追问 #1"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvTurnCardMeta"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="7dp"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text=""
+            android:textColor="#94A3B8"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <!-- User Follow-Up Prompt Bubble -->
+    <TextView
+        android:id="@+id/tvTurnUserPrompt"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="7dp"
+        android:background="@drawable/bg_turn_question_pill"
+        android:breakStrategy="simple"
+        android:hyphenationFrequency="none"
+        android:lineSpacingMultiplier="1.25"
+        android:paddingHorizontal="9dp"
+        android:paddingVertical="6dp"
+        android:textColor="#DBEAFE"
+        android:textIsSelectable="true"
+        android:textSize="12.5sp"
+        android:visibility="gone" />
+
+    <!-- Turn-Specific Answer Highlight -->
+    <TextView
+        android:id="@+id/tvTurnAnswer"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="7dp"
+        android:background="@drawable/bg_answer_box"
+        android:breakStrategy="simple"
+        android:hyphenationFrequency="none"
+        android:lineSpacingMultiplier="1.25"
+        android:paddingHorizontal="9dp"
+        android:paddingVertical="6dp"
+        android:textColor="#DCFCE7"
+        android:textIsSelectable="true"
+        android:textSize="13.5sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
+    <!-- Turn Explanation Body -->
+    <TextView
+        android:id="@+id/tvTurnExplanation"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="7dp"
+        android:breakStrategy="simple"
+        android:hyphenationFrequency="none"
+        android:lineSpacingMultiplier="1.35"
+        android:textColor="#E2E8F0"
+        android:textIsSelectable="true"
+        android:textSize="13sp" />
+
+    <!-- Per-Turn Action Row -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="9dp"
+        android:gravity="end|center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/btnTurnCopy"
+            android:layout_width="wrap_content"
+            android:layout_height="26dp"
+            android:background="@drawable/bg_pill_model_item"
+            android:gravity="center"
+            android:paddingHorizontal="9dp"
+            android:text="复制"
+            android:textColor="#CBD5E1"
+            android:textSize="11sp" />
+
+        <TextView
+            android:id="@+id/btnTurnWithdraw"
+            android:layout_width="wrap_content"
+            android:layout_height="26dp"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_btn_danger"
+            android:gravity="center"
+            android:paddingHorizontal="9dp"
+            android:text="撤回"
+            android:textColor="#FEE2E2"
+            android:textSize="11sp"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/btnTurnRewind"
+            android:layout_width="wrap_content"
+            android:layout_height="26dp"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_pill_model_item"
+            android:gravity="center"
+            android:paddingHorizontal="9dp"
+            android:text="↩ 退回此处"
+            android:textColor="#FDE68A"
+            android:textSize="11sp"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/btnTurnFork"
+            android:layout_width="wrap_content"
+            android:layout_height="26dp"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_pill_model_item"
+            android:gravity="center"
+            android:paddingHorizontal="9dp"
+            android:text="⑂ Fork"
+            android:textColor="#93C5FD"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+</LinearLayout>

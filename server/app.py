@@ -58,7 +58,7 @@ async def handle_health(request: web.Request) -> web.Response:
         {
             "status": "ok",
             "service": "snap-quiz-server",
-            "version": "1.6.0",
+            "version": "1.6.1",
             "default_model": cfg.default_model,
             "allowed_models": list(cfg.allowed_models),
             "tool_policy": cfg.tool_policy,

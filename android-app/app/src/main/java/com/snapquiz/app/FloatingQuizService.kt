@@ -65,7 +65,8 @@ class FloatingQuizService : Service() {
         val rawText: String,
         val durationSeconds: Double,
         val warmHit: Boolean,
-        val toolCallsUsed: Int
+        val toolCallsUsed: Int,
+        val createdAt: Long = System.currentTimeMillis()
     )
 
     private data class ScheduledTap(
@@ -3732,6 +3733,7 @@ class FloatingQuizService : Service() {
         val combinedExp = buildCombinedExplanationFrom(mergedTurns, baseFollowupCount = ctx.parentBaseFollowupCount)
         val updatedQ = HistoryQueryHelper.mergeQuestionText(ctx.parentQuestionText, res.question)
         val fuCount = ctx.parentBaseFollowupCount + (mergedTurns.size - 1).coerceAtLeast(1)
+        val turnsJson = serializeSessionTurnsForHistory(mergedTurns, updatedQ, bridgeRef)
         serviceScope.launch {
             try {
                 historyStore.updateFollowup(
@@ -3740,11 +3742,37 @@ class FloatingQuizService : Service() {
                     combinedExplanation = combinedExp,
                     updatedQuestion = updatedQ,
                     followupCount = fuCount,
-                    bridgeRef = bridgeRef
+                    bridgeRef = bridgeRef,
+                    turnsJson = turnsJson
                 )
             } catch (_: Throwable) {
             }
         }
+    }
+
+    private fun serializeSessionTurnsForHistory(
+        turns: List<TurnRecord>,
+        fullQuestion: String,
+        bridgeRef: String
+    ): String {
+        if (turns.isEmpty()) return ""
+        val baseQ = HistoryThreadCodec.extractBaseQuestion(fullQuestion)
+        val mapped = turns.mapIndexed { idx, t ->
+            HistoryTurn(
+                turnIndex = idx,
+                kindLabel = if (idx == 0) "首轮" else t.kindLabel.ifBlank { "追问" },
+                modelId = t.model,
+                modelLabel = prefs.activeShortLabelFor(t.model),
+                userText = t.userText,
+                addedQuestion = if (idx == 0) baseQ else t.question,
+                answer = t.answer,
+                explanation = t.explanation.ifBlank { t.rawText },
+                createdAt = t.createdAt,
+                durationSeconds = t.durationSeconds,
+                bridgeRef = bridgeRef
+            )
+        }
+        return HistoryThreadCodec.serializeTurns(mapped)
     }
 
     private fun persistToLocalHistory(
@@ -3761,6 +3789,8 @@ class FloatingQuizService : Service() {
         val modelLabel = prefs.activeShortLabelFor(effectiveUnifiedId)
         val bridgeRef = res.bridge?.ref.orEmpty()
         val thumbSrc = if (!isFollowup) (firstImageOverride ?: lastRequestFirstImage) else null
+        val turnsSnapshot = ArrayList(sessionTurns)
+        val turnsJson = serializeSessionTurnsForHistory(turnsSnapshot, questionText, bridgeRef)
 
         serviceScope.launch {
             try {
@@ -3774,7 +3804,8 @@ class FloatingQuizService : Service() {
                         explanation = combinedExp,
                         firstImageJpeg = thumbSrc,
                         bridgeRef = bridgeRef,
-                        isAutoMode = isAutoMode
+                        isAutoMode = isAutoMode,
+                        turnsJson = turnsJson
                     )
                     currentHistoryRecordId = newId
                 } else {
@@ -3784,7 +3815,8 @@ class FloatingQuizService : Service() {
                         combinedExplanation = combinedExp,
                         updatedQuestion = questionText,
                         followupCount = followupCount,
-                        bridgeRef = bridgeRef
+                        bridgeRef = bridgeRef,
+                        turnsJson = turnsJson
                     )
                 }
             } catch (_: Throwable) {
@@ -3856,7 +3888,7 @@ class FloatingQuizService : Service() {
 
         val usedRoute = prefs.resolveRoute(latest.model)
         tvBridgeStatus.text = when {
-            currentHistoryContext != null && sessionTurns.size == 1 ->
+            currentHistoryContext != null ->
                 "📌 已载入历史记录 · 可直接文字/截屏/框选/滚屏继续追问"
             usedRoute is SolveRoute.CustomApi -> "✓ 直连 ${usedRoute.profile.name} · 已存本机历史记录"
             bridge == null -> "✓ 已存本机历史记录（未返回 Bridge 信息）"
@@ -3941,14 +3973,15 @@ class FloatingQuizService : Service() {
                 }
             }
 
+            val resolvedTurns = HistoryThreadCodec.resolveTurns(rec)
             currentSessionId = null
             currentHistoryRecordId = rec.id
-            loadedHistoryBaseFollowupCount = rec.followupCount.coerceAtLeast(0)
+            loadedHistoryBaseFollowupCount = 0
             currentQuestionText = rec.question
-            currentHistoryContext = HistoryQueryHelper.buildHistoryContext(
+            currentHistoryContext = HistoryQueryHelper.buildHistoryContextFromTurns(
                 question = rec.question,
-                answer = rec.answer,
-                explanation = rec.explanation
+                turns = resolvedTurns,
+                fallbackAnswer = rec.answer
             )
             lastValidBubbleAnswer = extractBubbleAnswer(rec.answer)
 
@@ -3960,23 +3993,50 @@ class FloatingQuizService : Service() {
             lastFailedWasScroll = false
             lastFailedWasCrop = false
 
-            val displayModel = rec.modelId.ifBlank { prefs.selectedUnifiedModelId }
+            val defaultModel = rec.modelId.ifBlank { prefs.selectedUnifiedModelId }
             sessionTurns.clear()
-            sessionTurns.add(
-                TurnRecord(
-                    turnIndex = 1,
-                    kindLabel = "历史原题",
-                    userText = "",
-                    model = displayModel,
-                    question = rec.question,
-                    answer = rec.answer,
-                    explanation = rec.explanation,
-                    rawText = rec.explanation,
-                    durationSeconds = 0.0,
-                    warmHit = false,
-                    toolCallsUsed = 0
+            if (resolvedTurns.isNotEmpty()) {
+                resolvedTurns.forEachIndexed { idx, ht ->
+                    val turnAns = if (idx == resolvedTurns.lastIndex && ht.answer.isBlank()) {
+                        rec.answer
+                    } else {
+                        ht.answer
+                    }
+                    sessionTurns.add(
+                        TurnRecord(
+                            turnIndex = idx + 1,
+                            kindLabel = ht.kindLabel.ifBlank { if (idx == 0) "首轮" else "追问" },
+                            userText = ht.userText,
+                            model = ht.modelId.ifBlank { defaultModel },
+                            question = if (idx == 0) HistoryThreadCodec.extractBaseQuestion(rec.question) else ht.addedQuestion,
+                            answer = turnAns,
+                            explanation = ht.explanation,
+                            rawText = ht.explanation,
+                            durationSeconds = ht.durationSeconds,
+                            warmHit = false,
+                            toolCallsUsed = 0,
+                            createdAt = if (ht.createdAt > 0L) ht.createdAt else rec.createdAt
+                        )
+                    )
+                }
+            } else {
+                sessionTurns.add(
+                    TurnRecord(
+                        turnIndex = 1,
+                        kindLabel = "首轮",
+                        userText = "",
+                        model = defaultModel,
+                        question = rec.question,
+                        answer = rec.answer,
+                        explanation = rec.explanation,
+                        rawText = rec.explanation,
+                        durationSeconds = 0.0,
+                        warmHit = false,
+                        toolCallsUsed = 0,
+                        createdAt = rec.createdAt
+                    )
                 )
-            )
+            }
 
             setCollapsed(false)
             val bridge = if (rec.bridgeRef.isNotBlank()) {
@@ -3992,9 +4052,10 @@ class FloatingQuizService : Service() {
             } else {
                 null
             }
-            renderResult(bridge = bridge, combinedExp = rec.explanation, scrollToBottom = false)
+            val displayExp = buildCombinedExplanationText().ifBlank { rec.explanation }
+            renderResult(bridge = bridge, combinedExp = displayExp, scrollToBottom = false)
             tvFloatModel.text = "${prefs.activeShortLabelFor(prefs.getActiveModelId())} ▾"
-            tvDuration.text = "历史记录"
+            tvDuration.text = if (rec.forkedFromId > 0L) "⑂ 分支记录" else "历史记录"
         }
     }
 

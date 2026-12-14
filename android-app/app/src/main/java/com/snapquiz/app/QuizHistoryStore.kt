@@ -29,7 +29,11 @@ data class HistoryRecord(
     val thumbnailPath: String,
     val bridgeRef: String,
     val isAutoMode: Boolean,
-    val isStarred: Boolean
+    val isStarred: Boolean,
+    val initialAnswer: String = "",
+    val turnsJson: String = "",
+    val forkedFromId: Long = 0L,
+    val forkLabel: String = ""
 )
 
 class QuizHistoryStore(context: Context) : SQLiteOpenHelper(
@@ -60,7 +64,11 @@ class QuizHistoryStore(context: Context) : SQLiteOpenHelper(
                 thumbnail_path TEXT NOT NULL DEFAULT '',
                 bridge_ref TEXT NOT NULL DEFAULT '',
                 is_auto INTEGER NOT NULL DEFAULT 0,
-                is_starred INTEGER NOT NULL DEFAULT 0
+                is_starred INTEGER NOT NULL DEFAULT 0,
+                initial_answer TEXT NOT NULL DEFAULT '',
+                turns_json TEXT NOT NULL DEFAULT '',
+                forked_from_id INTEGER NOT NULL DEFAULT 0,
+                fork_label TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent()
         )
@@ -68,7 +76,29 @@ class QuizHistoryStore(context: Context) : SQLiteOpenHelper(
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Future schema migrations
+        if (oldVersion < 2) {
+            ensureColumn(db, "initial_answer", "TEXT NOT NULL DEFAULT ''")
+            ensureColumn(db, "turns_json", "TEXT NOT NULL DEFAULT ''")
+            ensureColumn(db, "forked_from_id", "INTEGER NOT NULL DEFAULT 0")
+            ensureColumn(db, "fork_label", "TEXT NOT NULL DEFAULT ''")
+            try {
+                db.execSQL("UPDATE $TABLE SET initial_answer = answer WHERE initial_answer = '' AND followup_count = 0")
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun ensureColumn(db: SQLiteDatabase, name: String, definition: String) {
+        val existing = HashSet<String>()
+        db.rawQuery("PRAGMA table_info($TABLE)", null).use { c ->
+            val nameIdx = c.getColumnIndex("name")
+            while (c.moveToNext()) {
+                if (nameIdx >= 0) existing.add(c.getString(nameIdx))
+            }
+        }
+        if (!existing.contains(name)) {
+            db.execSQL("ALTER TABLE $TABLE ADD COLUMN $name $definition")
+        }
     }
 
     fun insertRecord(
@@ -80,10 +110,29 @@ class QuizHistoryStore(context: Context) : SQLiteOpenHelper(
         explanation: String,
         firstImageJpeg: ByteArray?,
         bridgeRef: String,
-        isAutoMode: Boolean
+        isAutoMode: Boolean,
+        turnsJson: String = ""
     ): Long {
         val now = System.currentTimeMillis()
         val thumbPath = saveThumbnail(firstImageJpeg)
+        val effTurnsJson = turnsJson.ifBlank {
+            HistoryThreadCodec.serializeTurns(
+                listOf(
+                    HistoryTurn(
+                        turnIndex = 0,
+                        kindLabel = "首轮",
+                        modelId = modelId,
+                        modelLabel = modelLabel,
+                        userText = "",
+                        addedQuestion = HistoryThreadCodec.extractBaseQuestion(question),
+                        answer = answer,
+                        explanation = explanation,
+                        createdAt = now,
+                        bridgeRef = bridgeRef
+                    )
+                )
+            )
+        }
         val cv = ContentValues().apply {
             put("created_at", now)
             put("updated_at", now)
@@ -98,6 +147,10 @@ class QuizHistoryStore(context: Context) : SQLiteOpenHelper(
             put("bridge_ref", bridgeRef)
             put("is_auto", if (isAutoMode) 1 else 0)
             put("is_starred", 0)
+            put("initial_answer", answer)
+            put("turns_json", effTurnsJson)
+            put("forked_from_id", 0L)
+            put("fork_label", "")
         }
         val id = writableDatabase.insert(TABLE, null, cv)
         pruneOldRecords()
@@ -110,7 +163,8 @@ class QuizHistoryStore(context: Context) : SQLiteOpenHelper(
         combinedExplanation: String,
         updatedQuestion: String,
         followupCount: Int,
-        bridgeRef: String
+        bridgeRef: String,
+        turnsJson: String = ""
     ) {
         if (recordId <= 0L) return
         val cv = ContentValues().apply {
@@ -124,8 +178,98 @@ class QuizHistoryStore(context: Context) : SQLiteOpenHelper(
             if (bridgeRef.isNotBlank()) {
                 put("bridge_ref", bridgeRef)
             }
+            if (turnsJson.isNotBlank()) {
+                put("turns_json", turnsJson)
+            }
         }
         writableDatabase.update(TABLE, cv, "id = ?", arrayOf(recordId.toString()))
+    }
+
+    fun replaceTurns(
+        recordId: Long,
+        turns: List<HistoryTurn>,
+        baseQuestion: String,
+        fallbackInitialAnswer: String = "",
+        bridgeRef: String = ""
+    ): HistoryRecord? {
+        if (recordId <= 0L || turns.isEmpty()) return null
+        val mat = HistoryThreadCodec.materialize(
+            turns = turns,
+            baseQuestion = baseQuestion,
+            fallbackInitialAnswer = fallbackInitialAnswer
+        )
+        val cv = ContentValues().apply {
+            put("updated_at", System.currentTimeMillis())
+            put("answer", mat.latestAnswer)
+            put("explanation", mat.combinedExplanation)
+            put("question", mat.mergedQuestion)
+            put("followup_count", mat.followupCount)
+            put("turns_json", mat.turnsJson)
+            val initAns = turns.firstOrNull()?.answer?.trim().orEmpty()
+            if (initAns.isNotEmpty()) {
+                put("initial_answer", initAns)
+            }
+            if (bridgeRef.isNotBlank()) {
+                put("bridge_ref", bridgeRef)
+            }
+        }
+        writableDatabase.update(TABLE, cv, "id = ?", arrayOf(recordId.toString()))
+        return getById(recordId)
+    }
+
+    fun forkRecord(source: HistoryRecord, inclusiveTurnIndex: Int): HistoryRecord? {
+        val resolved = HistoryThreadCodec.resolveTurns(source)
+        if (resolved.isEmpty()) return null
+        val clampedIdx = inclusiveTurnIndex.coerceIn(0, resolved.lastIndex)
+        val forkedTurns = HistoryThreadCodec.forkAtTurn(resolved, clampedIdx)
+        val fallbackInitAns = source.initialAnswer.ifBlank {
+            forkedTurns.firstOrNull()?.answer?.ifBlank { source.answer }.orEmpty()
+        }
+        val mat = HistoryThreadCodec.materialize(
+            turns = forkedTurns,
+            baseQuestion = HistoryThreadCodec.extractBaseQuestion(source.question),
+            fallbackInitialAnswer = fallbackInitAns
+        )
+        val now = System.currentTimeMillis()
+        val copiedThumb = copyThumbnailFile(source.thumbnailPath)
+        val branchPoint = if (clampedIdx == 0) "首轮" else "追问#$clampedIdx"
+        val forkLbl = "分支自 #${source.id} · $branchPoint"
+        val cv = ContentValues().apply {
+            put("created_at", now)
+            put("updated_at", now)
+            put("provider_name", source.providerName)
+            put("model_id", source.modelId)
+            put("model_label", source.modelLabel)
+            put("question", mat.mergedQuestion)
+            put("answer", mat.latestAnswer)
+            put("explanation", mat.combinedExplanation)
+            put("followup_count", mat.followupCount)
+            put("thumbnail_path", copiedThumb)
+            put("bridge_ref", source.bridgeRef)
+            put("is_auto", if (source.isAutoMode) 1 else 0)
+            put("is_starred", 0)
+            put("initial_answer", forkedTurns.firstOrNull()?.answer?.ifBlank { fallbackInitAns }.orEmpty())
+            put("turns_json", mat.turnsJson)
+            put("forked_from_id", source.id)
+            put("fork_label", forkLbl)
+        }
+        val newId = writableDatabase.insert(TABLE, null, cv)
+        if (newId <= 0L) return null
+        pruneOldRecords()
+        return getById(newId)
+    }
+
+    private fun copyThumbnailFile(srcPath: String): String {
+        if (srcPath.isBlank()) return ""
+        val src = File(srcPath)
+        if (!src.isFile) return ""
+        return try {
+            val dst = File(thumbsDir, "th_fork_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.jpg")
+            src.copyTo(dst, overwrite = true)
+            dst.absolutePath
+        } catch (_: Throwable) {
+            ""
+        }
     }
 
     fun getById(id: Long): HistoryRecord? {
@@ -218,6 +362,14 @@ class QuizHistoryStore(context: Context) : SQLiteOpenHelper(
     }
 
     private fun readRecord(c: android.database.Cursor): HistoryRecord {
+        fun optStr(col: String): String {
+            val idx = c.getColumnIndex(col)
+            return if (idx >= 0 && !c.isNull(idx)) c.getString(idx).orEmpty() else ""
+        }
+        fun optLong(col: String): Long {
+            val idx = c.getColumnIndex(col)
+            return if (idx >= 0 && !c.isNull(idx)) c.getLong(idx) else 0L
+        }
         return HistoryRecord(
             id = c.getLong(c.getColumnIndexOrThrow("id")),
             createdAt = c.getLong(c.getColumnIndexOrThrow("created_at")),
@@ -232,7 +384,11 @@ class QuizHistoryStore(context: Context) : SQLiteOpenHelper(
             thumbnailPath = c.getString(c.getColumnIndexOrThrow("thumbnail_path")),
             bridgeRef = c.getString(c.getColumnIndexOrThrow("bridge_ref")),
             isAutoMode = c.getInt(c.getColumnIndexOrThrow("is_auto")) == 1,
-            isStarred = c.getInt(c.getColumnIndexOrThrow("is_starred")) == 1
+            isStarred = c.getInt(c.getColumnIndexOrThrow("is_starred")) == 1,
+            initialAnswer = optStr("initial_answer"),
+            turnsJson = optStr("turns_json"),
+            forkedFromId = optLong("forked_from_id"),
+            forkLabel = optStr("fork_label")
         )
     }
 
@@ -359,7 +515,7 @@ class QuizHistoryStore(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "snapquiz_history.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val TABLE = "quiz_history"
         private const val MAX_RECORDS = 500
         private const val MAX_THUMBS = 200

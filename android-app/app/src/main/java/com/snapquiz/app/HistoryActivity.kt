@@ -7,32 +7,20 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.os.SystemClock
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowManager
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
 import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.ListView
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -42,11 +30,6 @@ import java.util.Locale
 class HistoryActivity : AppCompatActivity() {
 
     private lateinit var store: QuizHistoryStore
-    private lateinit var prefs: Prefs
-    private val apiClient = ApiClient()
-    private val directClient = DirectApiClient()
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private lateinit var tvTitle: TextView
     private lateinit var etSearch: EditText
@@ -70,14 +53,24 @@ class HistoryActivity : AppCompatActivity() {
     private var selectedModelFilter: String = ""
     private var records: List<HistoryRecord> = emptyList()
     private lateinit var adapter: HistoryAdapter
+    private var launchingDetail = false
     private val timeFmt = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA)
-    private val fullTimeFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA)
+
+    private val detailLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        launchingDetail = false
+        if (res.resultCode == HistoryDetailActivity.RESULT_LOADED_INTO_OVERLAY) {
+            finish()
+        } else {
+            reload()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_history)
         store = QuizHistoryStore(this)
-        prefs = Prefs(this)
 
         tvTitle = findViewById(R.id.tvHistTitle)
         etSearch = findViewById(R.id.etHistSearch)
@@ -99,7 +92,7 @@ class HistoryActivity : AppCompatActivity() {
         adapter = HistoryAdapter()
         listView.adapter = adapter
         listView.setOnItemClickListener { _, _, position, _ ->
-            records.getOrNull(position)?.let { showDetailDialog(it) }
+            records.getOrNull(position)?.let { openDetail(it) }
         }
 
         findViewById<View>(R.id.btnHistBack).setOnClickListener { finish() }
@@ -145,6 +138,7 @@ class HistoryActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        launchingDetail = false
         if (intent?.getBooleanExtra(EXTRA_FROM_OVERLAY, false) == true) {
             FloatingQuizService.setOverlayTemporarilyHidden(true)
         }
@@ -152,22 +146,30 @@ class HistoryActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        if (intent?.getBooleanExtra(EXTRA_FROM_OVERLAY, false) == true) {
+        if (!launchingDetail && intent?.getBooleanExtra(EXTRA_FROM_OVERLAY, false) == true) {
             FloatingQuizService.setOverlayTemporarilyHidden(false)
         }
         super.onPause()
     }
 
     override fun onDestroy() {
-        if (intent?.getBooleanExtra(EXTRA_FROM_OVERLAY, false) == true) {
+        if (!launchingDetail && intent?.getBooleanExtra(EXTRA_FROM_OVERLAY, false) == true) {
             FloatingQuizService.setOverlayTemporarilyHidden(false)
         }
-        apiClient.cancelCurrent()
-        directClient.cancelCurrent()
-        activityScope.cancel()
-        mainHandler.removeCallbacksAndMessages(null)
         store.close()
         super.onDestroy()
+    }
+
+    private fun openDetail(rec: HistoryRecord) {
+        launchingDetail = true
+        val i = Intent(this, HistoryDetailActivity::class.java).apply {
+            putExtra(HistoryDetailActivity.EXTRA_RECORD_ID, rec.id)
+            putExtra(
+                HistoryDetailActivity.EXTRA_FROM_OVERLAY,
+                intent?.getBooleanExtra(EXTRA_FROM_OVERLAY, false) == true
+            )
+        }
+        detailLauncher.launch(i)
     }
 
     private fun selectCategory(cat: HistoryQueryHelper.Category) {
@@ -276,9 +278,9 @@ class HistoryActivity : AppCompatActivity() {
             "历史搜题记录 ($totalCount)"
         }
         tvSummary.text = if (filtered) {
-            "匹配 ${records.size} / 共 $totalCount 条 · 点击条目可查看详情并直接追问"
+            "匹配 ${records.size} / 共 $totalCount 条 · 点击条目查看分卡、撤回/退回/Fork 与追问"
         } else {
-            "共 $totalCount 条记录 · 点击任意记录可查看全文、追问或载入悬浮窗"
+            "共 $totalCount 条记录 · 点击任意记录进入详情页追问、撤回、退回或 Fork"
         }
         btnResetFilter.visibility = if (filtered) View.VISIBLE else View.GONE
 
@@ -293,513 +295,6 @@ class HistoryActivity : AppCompatActivity() {
             tvEmpty.visibility = View.GONE
         }
         adapter.notifyDataSetChanged()
-    }
-
-    private fun showDetailDialog(initialRec: HistoryRecord) {
-        var currentRec = store.getById(initialRec.id) ?: initialRec
-        var detailSessionId: String? = null
-        var detailModelId: String = prefs.getActiveModelId()
-        var activeHandle: RequestHandle? = null
-        var activeJob: Job? = null
-        var isSending = false
-        val streamBuf = StringBuilder()
-        var lastPreviewFlushMs = 0L
-        var pendingPreviewFlush: Runnable? = null
-
-        val view = LayoutInflater.from(this).inflate(R.layout.dialog_history_detail, null)
-        val dm = resources.displayMetrics
-
-        val tvMeta = view.findViewById<TextView>(R.id.tvDetailMeta)
-        val btnStar = view.findViewById<TextView>(R.id.btnDetailStar)
-        val btnJumpExp = view.findViewById<TextView>(R.id.btnDetailJumpExp)
-        val svDetail = view.findViewById<MaxHeightScrollView>(R.id.svHistoryDetailBody)
-        val ivThumb = view.findViewById<ImageView>(R.id.ivDetailThumb)
-        val boxExp = view.findViewById<View>(R.id.boxDetailExplanation)
-        val tvAns = view.findViewById<TextView>(R.id.tvDetailAnswer)
-        val tvExp = view.findViewById<TextView>(R.id.tvDetailExplanation)
-        val boxQ = view.findViewById<View>(R.id.boxDetailQuestion)
-        val tvQ = view.findViewById<TextView>(R.id.tvDetailQuestion)
-
-        val paneFollowup = view.findViewById<View>(R.id.paneDetailFollowup)
-        val tvModelPill = view.findViewById<TextView>(R.id.tvDetailModelPill)
-        val paneLive = view.findViewById<View>(R.id.paneDetailFollowupLive)
-        val tvLiveStatus = view.findViewById<TextView>(R.id.tvDetailFollowupStatus)
-        val svLivePreview = view.findViewById<MaxHeightScrollView>(R.id.svDetailFollowupPreview)
-        val tvLivePreview = view.findViewById<TextView>(R.id.tvDetailFollowupPreview)
-        val etFollowup = view.findViewById<EditText>(R.id.etDetailFollowupInput)
-        val btnFollowupCancel = view.findViewById<TextView>(R.id.btnDetailFollowupCancel)
-        val btnFollowupSend = view.findViewById<TextView>(R.id.btnDetailFollowupSend)
-
-        val btnFollowupToggle = view.findViewById<TextView>(R.id.btnDetailFollowupToggle)
-        val btnLoadOverlay = view.findViewById<TextView>(R.id.btnDetailLoadOverlay)
-        val btnCopyAns = view.findViewById<View>(R.id.btnDetailCopyAns)
-        val btnCopyAll = view.findViewById<View>(R.id.btnDetailCopyAll)
-        val btnDelete = view.findViewById<View>(R.id.btnDetailDelete)
-
-        svLivePreview.maxHeightPx = (110 * dm.density).toInt()
-
-        if (currentRec.thumbnailPath.isNotBlank() && File(currentRec.thumbnailPath).isFile) {
-            val bmp = BitmapFactory.decodeFile(currentRec.thumbnailPath)
-            if (bmp != null) {
-                ivThumb.setImageBitmap(bmp)
-                ivThumb.visibility = View.VISIBLE
-            }
-        }
-
-        fun updateDetailScrollHeight() {
-            val followupOpen = paneFollowup.visibility == View.VISIBLE
-            svDetail.maxHeightPx = if (followupOpen) {
-                (dm.heightPixels * 0.30f).toInt().coerceAtLeast((130 * dm.density).toInt())
-            } else {
-                OverlayLayoutBudget.computeHistoryDetailMaxHeightPx(dm.heightPixels, dm.density)
-            }
-        }
-
-        fun updateJumpLabel(scrollY: Int) {
-            val threshold = (boxExp.top - (24 * dm.density).toInt()).coerceAtLeast(16)
-            if (scrollY >= threshold) {
-                btnJumpExp.text = "↑ 答案"
-                btnJumpExp.setTextColor(0xFF86EFAC.toInt())
-            } else {
-                btnJumpExp.text = "↓ 解析"
-                btnJumpExp.setTextColor(0xFF93C5FD.toInt())
-            }
-        }
-
-        fun renderRecord(scrollToBottom: Boolean) {
-            val metaParts = ArrayList<String>()
-            metaParts.add(fullTimeFmt.format(Date(currentRec.createdAt)))
-            metaParts.add("${currentRec.providerName} · ${currentRec.modelLabel}")
-            if (currentRec.isAutoMode) metaParts.add("全自动")
-            if (currentRec.followupCount > 0) metaParts.add("含 ${currentRec.followupCount} 次追问")
-            if (currentRec.bridgeRef.isNotBlank()) metaParts.add("Bridge ${currentRec.bridgeRef}")
-            tvMeta.text = metaParts.joinToString(" | ")
-
-            btnStar.text = if (currentRec.isStarred) "★" else "☆"
-            btnStar.setTextColor(if (currentRec.isStarred) 0xFFFACC15.toInt() else 0xFF94A3B8.toInt())
-
-            tvAns.text = currentRec.answer.ifBlank { "（无）" }
-            tvExp.text = currentRec.explanation.ifBlank { "（无）" }
-            if (currentRec.question.isNotBlank()) {
-                boxQ.visibility = View.VISIBLE
-                tvQ.text = currentRec.question
-            } else {
-                boxQ.visibility = View.GONE
-            }
-
-            val showJump = OverlayLayoutBudget.isLongAnswer(currentRec.answer) ||
-                ivThumb.visibility == View.VISIBLE ||
-                currentRec.followupCount > 0
-            btnJumpExp.visibility = if (showJump) View.VISIBLE else View.GONE
-            updateDetailScrollHeight()
-            svDetail.post {
-                if (scrollToBottom) {
-                    svDetail.fullScroll(ScrollView.FOCUS_DOWN)
-                }
-                if (showJump) {
-                    updateJumpLabel(svDetail.scrollY)
-                }
-            }
-        }
-
-        fun updateModelPill() {
-            tvModelPill.text = "${prefs.activeShortLabelFor(detailModelId)} ▾"
-        }
-
-        fun clearPendingPreviewFlush() {
-            pendingPreviewFlush?.let { mainHandler.removeCallbacks(it) }
-            pendingPreviewFlush = null
-            lastPreviewFlushMs = 0L
-        }
-
-        fun setSendingState(sending: Boolean, statusText: String = "") {
-            isSending = sending
-            paneLive.visibility = if (sending) View.VISIBLE else View.GONE
-            if (sending) {
-                tvLiveStatus.text = statusText.ifBlank { "正在分析追问…" }
-                etFollowup.isEnabled = false
-                btnFollowupSend.isEnabled = false
-                btnFollowupSend.alpha = 0.5f
-                btnFollowupCancel.text = "停止"
-            } else {
-                clearPendingPreviewFlush()
-                svLivePreview.visibility = View.GONE
-                tvLivePreview.text = ""
-                etFollowup.isEnabled = true
-                btnFollowupSend.isEnabled = true
-                btnFollowupSend.alpha = 1.0f
-                btnFollowupCancel.text = "收起"
-            }
-        }
-
-        fun cancelActiveFollowup() {
-            activeHandle?.cancel()
-            activeHandle = null
-            activeJob?.cancel()
-            activeJob = null
-            setSendingState(false)
-        }
-
-        btnJumpExp.setOnClickListener {
-            val threshold = (boxExp.top - (24 * dm.density).toInt()).coerceAtLeast(16)
-            if (svDetail.scrollY >= threshold) {
-                svDetail.smoothScrollTo(0, 0)
-            } else {
-                svDetail.smoothScrollTo(0, boxExp.top)
-            }
-        }
-        svDetail.setOnScrollChangeListener { _, _, scrollY, _, _ ->
-            if (btnJumpExp.visibility == View.VISIBLE) {
-                updateJumpLabel(scrollY)
-            }
-        }
-
-        btnStar.setOnClickListener {
-            store.toggleStar(currentRec.id)
-            currentRec = store.getById(currentRec.id) ?: currentRec.copy(isStarred = !currentRec.isStarred)
-            renderRecord(scrollToBottom = false)
-            reload()
-        }
-
-        tvModelPill.setOnClickListener {
-            if (isSending) return@setOnClickListener
-            val models = prefs.getActiveModels()
-            if (models.isEmpty()) {
-                Toast.makeText(this, "暂无可选模型，请先在主界面同步或配置模型", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            val names = models.map { it.label.ifBlank { it.shortLabel } }.toTypedArray()
-            val curIdx = models.indexOfFirst { it.id == detailModelId }.coerceAtLeast(0)
-            AlertDialog.Builder(this)
-                .setTitle("选择追问模型")
-                .setSingleChoiceItems(names, curIdx) { d, which ->
-                    models.getOrNull(which)?.let { chosen ->
-                        detailModelId = chosen.id
-                        updateModelPill()
-                    }
-                    d.dismiss()
-                }
-                .setNegativeButton("取消", null)
-                .show()
-        }
-
-        fun submitDetailFollowup() {
-            if (isSending) return
-            val questionInput = etFollowup.text?.toString()?.trim().orEmpty()
-            if (questionInput.isEmpty()) {
-                Toast.makeText(this, "请输入追问内容", Toast.LENGTH_SHORT).show()
-                return
-            }
-
-            val route = prefs.resolveRoute(detailModelId)
-            if (route is SolveRoute.SelfHosted && !prefs.isSelfHostedConfigured()) {
-                Toast.makeText(this, "请先在主界面配置并测试服务器地址，或切换自定义 API 模型", Toast.LENGTH_LONG).show()
-                return
-            }
-            if (route is SolveRoute.CustomApi && route.profile.apiKey.isBlank()) {
-                Toast.makeText(this, "当前自定义接口未填写 API Key", Toast.LENGTH_LONG).show()
-                return
-            }
-
-            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-            imm.hideSoftInputFromWindow(etFollowup.windowToken, 0)
-
-            streamBuf.setLength(0)
-            val modelShort = prefs.activeShortLabelFor(detailModelId)
-            setSendingState(true, "正在向 $modelShort 发送历史追问…")
-
-            val sidToUse = detailSessionId
-            val histCtx = if (sidToUse.isNullOrBlank()) {
-                HistoryQueryHelper.buildHistoryContext(
-                    question = currentRec.question,
-                    answer = currentRec.answer,
-                    explanation = currentRec.explanation
-                )
-            } else {
-                null
-            }
-            // If this record had no OCR question text, attach saved thumbnail on first history follow-up
-            val fallbackPages: List<ByteArray> = if (
-                sidToUse.isNullOrBlank() &&
-                currentRec.question.isBlank() &&
-                currentRec.thumbnailPath.isNotBlank() &&
-                File(currentRec.thumbnailPath).isFile
-            ) {
-                try {
-                    listOf(File(currentRec.thumbnailPath).readBytes())
-                } catch (_: Throwable) {
-                    emptyList()
-                }
-            } else {
-                emptyList()
-            }
-
-            val handle = RequestHandle()
-            activeHandle = handle
-
-            fun flushPreviewNow() {
-                pendingPreviewFlush = null
-                if (!isSending) return
-                val full = streamBuf.toString()
-                if (full.isEmpty()) return
-                svLivePreview.visibility = View.VISIBLE
-                tvLivePreview.text = OverlayLayoutBudget.formatStreamPreviewTail(full, 2400)
-                lastPreviewFlushMs = SystemClock.uptimeMillis()
-                svLivePreview.post { svLivePreview.fullScroll(ScrollView.FOCUS_DOWN) }
-            }
-
-            val listener = object : SolveStreamListener {
-                override fun onStatus(stage: String, message: String) {
-                    mainHandler.post {
-                        if (activeHandle !== handle || !isSending) return@post
-                        tvLiveStatus.text = message
-                    }
-                }
-
-                override fun onSoftTimeout(taskId: String?, elapsedSec: Int, message: String) {
-                    mainHandler.post {
-                        if (activeHandle !== handle || !isSending) return@post
-                        tvLiveStatus.text = "⏱ 已超过 ${elapsedSec}s，仍在后台继续等待结果…"
-                    }
-                }
-
-                override fun onDelta(deltaText: String) {
-                    mainHandler.post {
-                        if (activeHandle !== handle || !isSending) return@post
-                        streamBuf.append(deltaText)
-                        val now = SystemClock.uptimeMillis()
-                        val elapsed = now - lastPreviewFlushMs
-                        if (elapsed >= 80L && pendingPreviewFlush == null) {
-                            flushPreviewNow()
-                        } else if (pendingPreviewFlush == null) {
-                            val r = Runnable { flushPreviewNow() }
-                            pendingPreviewFlush = r
-                            mainHandler.postDelayed(r, (80L - elapsed).coerceIn(16L, 80L))
-                        }
-                    }
-                }
-
-                override fun onDone(result: SolveResult) {
-                    mainHandler.post {
-                        if (activeHandle !== handle) return@post
-                        activeHandle = null
-                        activeJob = null
-                        setSendingState(false)
-
-                        if (result.sessionId.isNotBlank()) {
-                            detailSessionId = result.sessionId
-                        }
-                        val nextFuCount = currentRec.followupCount + 1
-                        val effModelId = if (detailModelId.startsWith(ProviderProfile.CUSTOM_PREFIX)) {
-                            detailModelId
-                        } else {
-                            result.model.ifBlank { detailModelId }
-                        }
-                        val effLabel = prefs.activeShortLabelFor(effModelId)
-                        val combinedExp = HistoryQueryHelper.appendHistoryFollowup(
-                            existingExplanation = currentRec.explanation,
-                            followupNo = nextFuCount,
-                            kindLabel = "历史追问",
-                            modelShortLabel = effLabel,
-                            userText = questionInput,
-                            newAnswer = result.answer,
-                            newExplanation = result.explanation,
-                            rawText = result.rawText
-                        )
-                        val mergedQ = HistoryQueryHelper.mergeQuestionText(currentRec.question, result.question)
-                        val latestAns = result.answer.ifBlank { currentRec.answer }
-                        val bridgeRef = result.bridge?.ref?.ifBlank { currentRec.bridgeRef } ?: currentRec.bridgeRef
-
-                        store.updateFollowup(
-                            recordId = currentRec.id,
-                            latestAnswer = latestAns,
-                            combinedExplanation = combinedExp,
-                            updatedQuestion = mergedQ,
-                            followupCount = nextFuCount,
-                            bridgeRef = bridgeRef
-                        )
-                        currentRec = store.getById(currentRec.id) ?: currentRec.copy(
-                            updatedAt = System.currentTimeMillis(),
-                            question = mergedQ,
-                            answer = latestAns,
-                            explanation = combinedExp,
-                            followupCount = nextFuCount,
-                            bridgeRef = bridgeRef
-                        )
-                        etFollowup.setText("")
-                        renderRecord(scrollToBottom = true)
-                        reload()
-                        Toast.makeText(this@HistoryActivity, "已完成第 $nextFuCount 次追问并写入历史", Toast.LENGTH_SHORT).show()
-                    }
-                }
-
-                override fun onError(message: String) {
-                    mainHandler.post {
-                        if (activeHandle !== handle) return@post
-                        activeHandle = null
-                        activeJob = null
-                        setSendingState(false)
-                        Toast.makeText(this@HistoryActivity, "追问失败：$message", Toast.LENGTH_LONG).show()
-                    }
-                }
-            }
-
-            val allowBg = prefs.allowBgContinueOnTimeout
-            activeJob = when (route) {
-                is SolveRoute.CustomApi -> activityScope.launch {
-                    directClient.solveBlocking(
-                        profile = route.profile,
-                        modelId = route.rawModelId,
-                        jpegPages = fallbackPages,
-                        sessionId = sidToUse,
-                        followupText = questionInput,
-                        historyContext = histCtx,
-                        closeSessionId = null,
-                        autoClick = false,
-                        screenWidth = 0,
-                        screenHeight = 0,
-                        continueOnTimeout = allowBg,
-                        handle = handle,
-                        listener = listener
-                    )
-                }
-                is SolveRoute.SelfHosted -> {
-                    val url = prefs.serverUrl
-                    val token = prefs.apiToken
-                    val bridgeGroup = prefs.bridgeGroupId
-                    val bridgeMode = prefs.bridgeMode
-                    val allowTools = prefs.allowTools
-                    activityScope.launch {
-                        apiClient.solveBlocking(
-                            serverUrl = url,
-                            token = token,
-                            model = route.serverModelId,
-                            bridgeGroupId = bridgeGroup,
-                            bridgeMode = bridgeMode,
-                            jpegPages = fallbackPages,
-                            sessionId = sidToUse,
-                            followupText = questionInput,
-                            historyContext = histCtx,
-                            closeSessionId = null,
-                            allowTools = allowTools,
-                            autoClick = false,
-                            continueOnTimeout = allowBg,
-                            handle = handle,
-                            listener = listener
-                        )
-                    }
-                }
-            }
-        }
-
-        btnFollowupSend.setOnClickListener { submitDetailFollowup() }
-        etFollowup.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_SEND) {
-                submitDetailFollowup()
-                true
-            } else {
-                false
-            }
-        }
-        btnFollowupCancel.setOnClickListener {
-            if (isSending) {
-                cancelActiveFollowup()
-                Toast.makeText(this, "已停止本次追问", Toast.LENGTH_SHORT).show()
-            } else {
-                paneFollowup.visibility = View.GONE
-                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                imm.hideSoftInputFromWindow(etFollowup.windowToken, 0)
-                updateDetailScrollHeight()
-            }
-        }
-
-        btnFollowupToggle.setOnClickListener {
-            if (paneFollowup.visibility == View.VISIBLE) {
-                if (isSending) return@setOnClickListener
-                paneFollowup.visibility = View.GONE
-                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                imm.hideSoftInputFromWindow(etFollowup.windowToken, 0)
-                updateDetailScrollHeight()
-            } else {
-                updateModelPill()
-                paneFollowup.visibility = View.VISIBLE
-                updateDetailScrollHeight()
-                etFollowup.post {
-                    etFollowup.requestFocus()
-                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                    imm.showSoftInput(etFollowup, InputMethodManager.SHOW_IMPLICIT)
-                }
-            }
-        }
-
-        val dlg = AlertDialog.Builder(this)
-            .setView(view)
-            .setPositiveButton("关闭", null)
-            .create()
-
-        if (FloatingQuizService.isRunning) {
-            btnLoadOverlay.visibility = View.VISIBLE
-            btnLoadOverlay.setOnClickListener {
-                cancelActiveFollowup()
-                val loaded = FloatingQuizService.loadHistoryRecord(currentRec)
-                if (loaded) {
-                    dlg.dismiss()
-                    Toast.makeText(this, "已载入悬浮窗，可直接文字/截屏追问", Toast.LENGTH_SHORT).show()
-                    finish()
-                } else {
-                    Toast.makeText(this, "悬浮窗未运行，请先开启悬浮窗", Toast.LENGTH_SHORT).show()
-                }
-            }
-        } else {
-            btnLoadOverlay.visibility = View.GONE
-        }
-
-        btnCopyAns.setOnClickListener {
-            copyText("SnapQuiz 答案", currentRec.answer)
-        }
-        btnCopyAll.setOnClickListener {
-            val all = buildString {
-                if (currentRec.question.isNotBlank()) append("【题目】\n").append(currentRec.question).append("\n\n")
-                append("【答案】\n").append(currentRec.answer).append("\n\n")
-                append("【解析】\n").append(currentRec.explanation)
-            }
-            copyText("SnapQuiz 完整解答", all)
-        }
-        btnDelete.setOnClickListener {
-            cancelActiveFollowup()
-            store.deleteById(currentRec.id)
-            dlg.dismiss()
-            reload()
-            Toast.makeText(this, "已删除该条记录", Toast.LENGTH_SHORT).show()
-        }
-
-        dlg.setOnDismissListener {
-            cancelActiveFollowup()
-            val sid = detailSessionId
-            detailSessionId = null
-            if (!sid.isNullOrBlank()) {
-                directClient.closeSession(sid)
-                if (prefs.isSelfHostedConfigured()) {
-                    val url = prefs.serverUrl
-                    val token = prefs.apiToken
-                    activityScope.launch {
-                        apiClient.closeSession(url, token, sid)
-                    }
-                }
-            }
-        }
-
-        updateModelPill()
-        renderRecord(scrollToBottom = false)
-        dlg.show()
-        // Allow AlertDialog's initially-GONE EditText to receive soft keyboard focus once shown
-        dlg.window?.let { win ->
-            win.clearFlags(
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
-            )
-            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        }
     }
 
     private fun exportCurrentRecords() {
@@ -878,6 +373,7 @@ class HistoryActivity : AppCompatActivity() {
 
             val badges = buildString {
                 append(rec.modelLabel)
+                if (rec.forkedFromId > 0L) append(" · ⑂分支")
                 if (rec.isAutoMode) append(" · 自动")
                 if (rec.followupCount > 0) append(" · 追问${rec.followupCount}")
             }

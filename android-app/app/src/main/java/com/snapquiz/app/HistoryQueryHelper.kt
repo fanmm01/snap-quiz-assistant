@@ -75,6 +75,25 @@ object HistoryQueryHelper {
         return if (out.length <= cap) out else out.substring(0, cap)
     }
 
+    fun buildHistoryContextFromTurns(
+        question: String,
+        turns: List<HistoryTurn>,
+        fallbackAnswer: String = "",
+        maxChars: Int = MAX_HISTORY_CONTEXT_CHARS
+    ): String {
+        val mat = HistoryThreadCodec.materialize(
+            turns = turns,
+            baseQuestion = question,
+            fallbackInitialAnswer = fallbackAnswer
+        )
+        return buildHistoryContext(
+            question = mat.mergedQuestion,
+            answer = mat.latestAnswer,
+            explanation = mat.combinedExplanation,
+            maxChars = maxChars
+        )
+    }
+
     fun appendHistoryFollowup(
         existingExplanation: String,
         followupNo: Int,
