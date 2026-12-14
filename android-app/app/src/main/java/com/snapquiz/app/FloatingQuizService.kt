@@ -6,10 +6,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
@@ -37,6 +39,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -241,6 +244,24 @@ class FloatingQuizService : Service() {
     private var autoConsecutiveErrors = 0
     private var pendingAutoResumeAction: (() -> Unit)? = null
 
+    // v1.5.5: Immediately wake sleeping background pollers when user turns on / unlocks the screen
+    private var screenWakeReceiverRegistered = false
+    private val screenWakeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
+                mainHandler.post { wakeAllPollingHandles() }
+            }
+        }
+    }
+
+    private fun wakeAllPollingHandles() {
+        foregroundCtx?.handle?.wakePoll()
+        for (bg in backgroundContexts.values) {
+            bg.handle.wakePoll()
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         isRunning = true
@@ -248,6 +269,16 @@ class FloatingQuizService : Service() {
         prefs = Prefs(this)
         historyStore = QuizHistoryStore(this)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            ContextCompat.registerReceiver(this, screenWakeReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
+            screenWakeReceiverRegistered = true
+        } catch (_: Throwable) {
+            screenWakeReceiverRegistered = false
+        }
         captureManager = ScreenCaptureManager(this) {
             needsReauth = true
             stopAutoPilot(reason = null, restoreOverlays = true)
@@ -3658,6 +3689,13 @@ class FloatingQuizService : Service() {
             }
         }
         rootView = null
+        if (screenWakeReceiverRegistered) {
+            try {
+                unregisterReceiver(screenWakeReceiver)
+            } catch (_: Throwable) {
+            }
+            screenWakeReceiverRegistered = false
+        }
         super.onDestroy()
     }
 

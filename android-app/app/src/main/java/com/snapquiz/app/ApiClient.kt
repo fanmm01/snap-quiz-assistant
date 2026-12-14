@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicReference
 class RequestHandle {
     private val cancelled = AtomicBoolean(false)
     private val currentConn = AtomicReference<HttpURLConnection?>(null)
+    private val wakeLock = Object()
 
     val isCancelled: Boolean
         get() = cancelled.get()
@@ -32,12 +33,43 @@ class RequestHandle {
         currentConn.compareAndSet(conn, null)
     }
 
+    /**
+     * Wakes any sleeping background poller immediately (e.g. on screen-on / Doze wakeup)
+     * without cancelling the request.
+     */
+    fun wakePoll() {
+        synchronized(wakeLock) {
+            wakeLock.notifyAll()
+        }
+    }
+
+    /**
+     * Sleeps up to [ms] milliseconds unless cancelled or woken early via [wakePoll].
+     * Returns false if the request has been cancelled.
+     */
+    fun sleepOrWake(ms: Long): Boolean {
+        if (cancelled.get()) return false
+        if (ms <= 0L) return !cancelled.get()
+        synchronized(wakeLock) {
+            if (cancelled.get()) return false
+            try {
+                wakeLock.wait(ms)
+            } catch (_: InterruptedException) {
+                return false
+            }
+        }
+        return !cancelled.get()
+    }
+
     fun cancel() {
         cancelled.set(true)
         val conn = currentConn.getAndSet(null)
         try {
             conn?.disconnect()
         } catch (_: Throwable) {
+        }
+        synchronized(wakeLock) {
+            wakeLock.notifyAll()
         }
     }
 }
@@ -475,6 +507,8 @@ class ApiClient {
         )
     }
 
+    private enum class PollOutcome { DONE, ERROR, RUNNING, TRANSIENT_FAILURE }
+
     private fun pollTaskUntilDone(
         base: String,
         token: String,
@@ -488,12 +522,13 @@ class ApiClient {
         listener: SolveStreamListener
     ) {
         var softNotified = initialSoftNotified
-        var consecutiveErrors = 0
+        var consecutiveTransientErrors = 0
         val hardDeadlineMs = startedMs + 960_000L
 
-        while (!handle.isCancelled && System.currentTimeMillis() < hardDeadlineMs) {
+        fun pollOnce(): PollOutcome {
+            if (handle.isCancelled) return PollOutcome.DONE
             var pollConn: HttpURLConnection? = null
-            try {
+            return try {
                 pollConn = (URL("$base/api/solve/task/$taskId").openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 8000
@@ -504,7 +539,7 @@ class ApiClient {
                     }
                 }
                 handle.attach(pollConn)
-                if (handle.isCancelled) return
+                if (handle.isCancelled) return PollOutcome.DONE
 
                 val code = pollConn.responseCode
                 val body = (if (code in 200..299) pollConn.inputStream else pollConn.errorStream)
@@ -514,57 +549,53 @@ class ApiClient {
 
                 if (code == 404) {
                     listener.onError("后台任务已过期或不存在")
-                    return
+                    return PollOutcome.ERROR
+                }
+                if (code == 401 || code == 403) {
+                    listener.onError("后台轮询鉴权失败 (HTTP $code)")
+                    return PollOutcome.ERROR
                 }
                 if (code !in 200..299) {
-                    consecutiveErrors += 1
-                    if (consecutiveErrors >= 15) {
-                        listener.onError("轮询后台任务失败 (HTTP $code)")
-                        return
+                    return PollOutcome.TRANSIENT_FAILURE
+                }
+
+                val obj = JSONObject(body)
+                when (obj.optString("status", "")) {
+                    "done" -> {
+                        val resObj = obj.optJSONObject("result")
+                        if (resObj != null) {
+                            listener.onDone(parseSolveResultJson(resObj, fallbackModel, fallbackSessionId))
+                        } else {
+                            listener.onError("后台任务完成但缺少结果字段")
+                        }
+                        PollOutcome.DONE
                     }
-                } else {
-                    consecutiveErrors = 0
-                    val obj = JSONObject(body)
-                    when (obj.optString("status", "")) {
-                        "done" -> {
-                            val resObj = obj.optJSONObject("result")
-                            if (resObj != null) {
-                                listener.onDone(parseSolveResultJson(resObj, fallbackModel, fallbackSessionId))
-                            } else {
-                                listener.onError("后台任务完成但缺少结果字段")
-                            }
-                            return
-                        }
-                        "error" -> {
-                            listener.onError(obj.optString("error", "后台解题失败"))
-                            return
-                        }
-                        "running" -> {
-                            val elapsed = obj.optDouble(
-                                "elapsed_seconds",
-                                (System.currentTimeMillis() - startedMs) / 1000.0
-                            ).toInt()
-                            if (!softNotified && elapsed >= softTimeoutSec) {
-                                softNotified = true
-                                listener.onSoftTimeout(
-                                    taskId,
-                                    elapsed,
-                                    "答题已超过 ${softTimeoutSec}s，仍在后台继续运行（完成后自动写入历史；未点击重试将自动显示）"
-                                )
-                            }
-                            val stage = obj.optString("last_stage", "thinking")
-                            val msg = obj.optString("last_message", "后台继续解答中…")
-                            listener.onStatus(stage, msg)
-                        }
+                    "error" -> {
+                        listener.onError(obj.optString("error", "后台解题失败"))
+                        PollOutcome.ERROR
                     }
+                    "running" -> {
+                        val elapsed = obj.optDouble(
+                            "elapsed_seconds",
+                            (System.currentTimeMillis() - startedMs) / 1000.0
+                        ).toInt()
+                        if (!softNotified && elapsed >= softTimeoutSec) {
+                            softNotified = true
+                            listener.onSoftTimeout(
+                                taskId,
+                                elapsed,
+                                "答题已超过 ${softTimeoutSec}s，仍在后台继续运行（完成后自动写入历史；未点击重试将自动显示）"
+                            )
+                        }
+                        val stage = obj.optString("last_stage", "thinking")
+                        val msg = obj.optString("last_message", "后台继续解答中…")
+                        listener.onStatus(stage, msg)
+                        PollOutcome.RUNNING
+                    }
+                    else -> PollOutcome.TRANSIENT_FAILURE
                 }
             } catch (_: Throwable) {
-                if (handle.isCancelled) return
-                consecutiveErrors += 1
-                if (consecutiveErrors >= 20) {
-                    listener.onError("后台轮询连接多次失败，请检查网络")
-                    return
-                }
+                if (handle.isCancelled) PollOutcome.DONE else PollOutcome.TRANSIENT_FAILURE
             } finally {
                 handle.detach(pollConn)
                 try {
@@ -572,16 +603,52 @@ class ApiClient {
                 } catch (_: Throwable) {
                 }
             }
+        }
 
-            try {
-                Thread.sleep(3500L)
-            } catch (_: InterruptedException) {
-                return
+        // Main polling loop within the 16-minute window (Doze-safe backoff, instantly woken on screen-on)
+        while (!handle.isCancelled && System.currentTimeMillis() < hardDeadlineMs) {
+            when (pollOnce()) {
+                PollOutcome.DONE, PollOutcome.ERROR -> return
+                PollOutcome.RUNNING -> {
+                    consecutiveTransientErrors = 0
+                    if (!handle.sleepOrWake(3500L)) return
+                }
+                PollOutcome.TRANSIENT_FAILURE -> {
+                    consecutiveTransientErrors += 1
+                    val backoffMs = when {
+                        consecutiveTransientErrors <= 2 -> 3500L
+                        consecutiveTransientErrors <= 5 -> 6000L
+                        else -> 12000L
+                    }
+                    if (!handle.sleepOrWake(backoffMs)) return
+                }
+            }
+        }
+
+        if (handle.isCancelled) return
+
+        // v1.5.5 CRITICAL FIX: When waking from Android Doze sleep AFTER hardDeadlineMs (16+ min),
+        // ALWAYS perform final grace fetches (up to 4 attempts as Wi-Fi/5G reconnects) so completed
+        // server results (retained 24h on disk) are still recovered cleanly instead of falsely timing out!
+        var lastOutcome = PollOutcome.TRANSIENT_FAILURE
+        for (attempt in 0 until 4) {
+            if (handle.isCancelled) return
+            lastOutcome = pollOnce()
+            when (lastOutcome) {
+                PollOutcome.DONE, PollOutcome.ERROR -> return
+                PollOutcome.RUNNING -> break
+                PollOutcome.TRANSIENT_FAILURE -> {
+                    if (attempt < 3 && !handle.sleepOrWake(2500L)) return
+                }
             }
         }
 
         if (!handle.isCancelled) {
-            listener.onError("后台续跑超过安全时限（16 分钟），已自动结束")
+            if (lastOutcome == PollOutcome.RUNNING) {
+                listener.onError("后台续跑超过安全时限（16 分钟），已自动结束")
+            } else {
+                listener.onError("休眠唤醒后暂无法连接服务器，请检查网络并在服务端留档或历史中查看结果")
+            }
         }
     }
 

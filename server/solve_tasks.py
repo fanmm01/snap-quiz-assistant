@@ -7,14 +7,19 @@ decoupled from the HTTP SSE response stream:
   task keeps running up to `cfg.bg_hard_timeout_sec`.
 - Client disconnects (retry, next question, or mobile network handoff) unsubscribe
   the dead stream without cancelling the running model turn.
-- Completed results remain queryable via `GET /api/solve/task/{task_id}` for 30
-  minutes so clients can recover full results and persist them to local history.
+- Completed results remain queryable via `GET /api/solve/task/{task_id}` for 24
+  hours (in RAM + atomic JSON disk cache under `records/tasks/`) so clients
+  waking from long Android Doze sleep or server restarts can always recover full
+  results and persist them to local history.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import re
 import time
 import uuid
 from collections import OrderedDict
@@ -27,6 +32,7 @@ from quiz_common import QuizError
 logger = logging.getLogger("snapquiz.tasks")
 
 EventItem = Optional[Tuple[str, Dict[str, Any]]]
+_SAFE_TASK_ID_RE = re.compile(r"^[0-9a-f]{8,32}$")
 
 
 @dataclass
@@ -48,10 +54,95 @@ class SolveTask:
 
 
 class SolveTaskManager:
-    def __init__(self, max_retained: int = 32, retain_ttl_sec: float = 1800.0) -> None:
+    def __init__(
+        self,
+        max_retained: int = 128,
+        retain_ttl_sec: float = 86400.0,
+        persist_dir: Optional[str] = None,
+    ) -> None:
         self._tasks: "OrderedDict[str, SolveTask]" = OrderedDict()
         self._max_retained = max_retained
         self._retain_ttl_sec = retain_ttl_sec
+        self._persist_dir = persist_dir
+        self._last_disk_prune = 0.0
+        if self._persist_dir:
+            with suppress(OSError):
+                os.makedirs(self._persist_dir, exist_ok=True)
+
+    def _task_file(self, task_id: str) -> Optional[str]:
+        if not self._persist_dir or not _SAFE_TASK_ID_RE.fullmatch(task_id):
+            return None
+        return os.path.join(self._persist_dir, f"{task_id}.json")
+
+    def _persist_terminal(self, task: SolveTask) -> None:
+        path = self._task_file(task.task_id)
+        if not path:
+            return
+        snap = self._build_snapshot_dict(task)
+        snap["saved_at_epoch"] = time.time()
+        tmp_path = f"{path}.tmp"
+        try:
+            os.makedirs(self._persist_dir, exist_ok=True)
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(snap, fh, ensure_ascii=False)
+            os.replace(tmp_path, path)
+        except OSError as exc:
+            logger.warning("Failed to persist solve task %s to disk: %s", task.task_id, exc)
+            with suppress(OSError):
+                os.remove(tmp_path)
+
+    def _load_persisted(self, task_id: str) -> Optional[Dict[str, Any]]:
+        path = self._task_file(task_id)
+        if not path or not os.path.isfile(path):
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                return None
+            saved_at = float(data.get("saved_at_epoch") or os.path.getmtime(path))
+            if (time.time() - saved_at) >= self._retain_ttl_sec:
+                with suppress(OSError):
+                    os.remove(path)
+                return None
+            return data
+        except Exception:
+            return None
+
+    def _prune_disk(self) -> None:
+        if not self._persist_dir or not os.path.isdir(self._persist_dir):
+            return
+        now_wall = time.time()
+        if (now_wall - self._last_disk_prune) < 300.0:
+            return
+        self._last_disk_prune = now_wall
+        try:
+            for entry in os.scandir(self._persist_dir):
+                if not entry.is_file() or not entry.name.endswith(".json"):
+                    continue
+                with suppress(OSError):
+                    if (now_wall - entry.stat().st_mtime) >= self._retain_ttl_sec:
+                        os.remove(entry.path)
+        except OSError:
+            pass
+
+    def _build_snapshot_dict(self, task: SolveTask) -> Dict[str, Any]:
+        end_t = task.finished_monotonic if task.finished_monotonic is not None else time.monotonic()
+        snap: Dict[str, Any] = {
+            "task_id": task.task_id,
+            "status": task.status,
+            "model": task.model,
+            "elapsed_seconds": round(max(0.0, end_t - task.started_monotonic), 2),
+            "soft_timeout_sec": task.soft_timeout_sec,
+            "last_stage": task.last_stage,
+            "last_message": task.last_message,
+            "partial_text_len": len(task.partial_text),
+        }
+        if task.status == "done" and task.result_payload is not None:
+            snap["result"] = task.result_payload
+        elif task.status == "error":
+            snap["error"] = task.error
+        return snap
 
     def active_count(self) -> int:
         return sum(1 for t in self._tasks.values() if t.status == "running")
@@ -72,6 +163,7 @@ class SolveTaskManager:
                     break
             if not removed:
                 break
+        self._prune_disk()
 
     def _broadcast(self, task: SolveTask, item: EventItem) -> None:
         for q in list(task.subscribers):
@@ -148,6 +240,7 @@ class SolveTaskManager:
                 task.status = "error"
                 task.error = "未收到模型结果"
                 task.finished_monotonic = time.monotonic()
+                self._persist_terminal(task)
                 self._broadcast(task, ("error", {"error": task.error}))
                 return
 
@@ -160,6 +253,7 @@ class SolveTaskManager:
             task.result_payload = payload
             task.status = "done"
             task.finished_monotonic = time.monotonic()
+            self._persist_terminal(task)
             logger.info(
                 "bg-managed solve done task=%s model=%s dur=%.2fs warm=%s turn=%s sid=%s idx=%s tools=%s bridge_ok=%s ref=%s subs=%d",
                 task.task_id,
@@ -179,6 +273,7 @@ class SolveTaskManager:
             task.status = "error"
             task.error = "服务正在关闭，任务已取消"
             task.finished_monotonic = time.monotonic()
+            self._persist_terminal(task)
             self._broadcast(task, ("error", {"error": task.error}))
             raise
         except QuizError as exc:
@@ -186,12 +281,14 @@ class SolveTaskManager:
             task.status = "error"
             task.error = str(exc)
             task.finished_monotonic = time.monotonic()
+            self._persist_terminal(task)
             self._broadcast(task, ("error", {"error": task.error}))
         except Exception as exc:
             logger.exception("bg-managed solve unexpected error task=%s", task.task_id)
             task.status = "error"
             task.error = f"服务器内部错误: {exc}"
             task.finished_monotonic = time.monotonic()
+            self._persist_terminal(task)
             self._broadcast(task, ("error", {"error": task.error}))
         finally:
             with suppress(Exception):
@@ -217,24 +314,9 @@ class SolveTaskManager:
     def get_snapshot(self, task_id: str) -> Optional[Dict[str, Any]]:
         self._prune()
         task = self._tasks.get(task_id)
-        if task is None:
-            return None
-        end_t = task.finished_monotonic if task.finished_monotonic is not None else time.monotonic()
-        snap: Dict[str, Any] = {
-            "task_id": task.task_id,
-            "status": task.status,
-            "model": task.model,
-            "elapsed_seconds": round(max(0.0, end_t - task.started_monotonic), 2),
-            "soft_timeout_sec": task.soft_timeout_sec,
-            "last_stage": task.last_stage,
-            "last_message": task.last_message,
-            "partial_text_len": len(task.partial_text),
-        }
-        if task.status == "done" and task.result_payload is not None:
-            snap["result"] = task.result_payload
-        elif task.status == "error":
-            snap["error"] = task.error
-        return snap
+        if task is not None:
+            return self._build_snapshot_dict(task)
+        return self._load_persisted(task_id)
 
     async def shutdown(self) -> None:
         running = [t.bg_task for t in self._tasks.values() if t.bg_task and not t.bg_task.done()]

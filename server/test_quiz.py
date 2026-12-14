@@ -875,6 +875,17 @@ class DualEngineV13Test(IsolatedAsyncioTestCase):
             self.assertEqual(final_snap["result"]["answer"], "D")
             # Both foreground fast retry AND detached slow task archived to Bridge!
             self.assertEqual(len(self.bridge_pushes), pushes_before + 2)
+
+            # 4. v1.5.5 disk persistence: fresh SolveTaskManager (simulating eviction / restart after Doze sleep)
+            #    still recovers the completed task snapshot from records/tasks/{task_id}.json!
+            from solve_tasks import SolveTaskManager
+
+            restarted_mgr = SolveTaskManager(persist_dir=str(self.root / "records" / "tasks"))
+            recovered = restarted_mgr.get_snapshot(task_id)
+            self.assertIsNotNone(recovered, "Disk-persisted task must survive RAM eviction / restart!")
+            assert recovered is not None
+            self.assertEqual(recovered["status"], "done")
+            self.assertEqual(recovered["result"]["answer"], "D")
         finally:
             self.client.app["cfg"] = orig_app_cfg
             self.runner.cfg = orig_runner_cfg

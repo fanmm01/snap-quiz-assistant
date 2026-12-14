@@ -36,8 +36,8 @@ android {
         applicationId = "com.snapquiz.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 13
-        versionName = "1.5.4"
+        versionCode = 14
+        versionName = "1.5.5"
 
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"${prop("snapquiz.defaultUrl", "http://YOUR_SERVER_IP:18765")}\"")
         buildConfigField("String", "DEFAULT_API_TOKEN", "\"${prop("snapquiz.defaultToken", "")}\"")
