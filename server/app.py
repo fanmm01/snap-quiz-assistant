@@ -58,7 +58,7 @@ async def handle_health(request: web.Request) -> web.Response:
         {
             "status": "ok",
             "service": "snap-quiz-server",
-            "version": "1.5.5",
+            "version": "1.5.6",
             "default_model": cfg.default_model,
             "allowed_models": list(cfg.allowed_models),
             "tool_policy": cfg.tool_policy,
@@ -747,7 +747,7 @@ def create_app(cfg: Optional[ServerConfig] = None) -> web.Application:
 def main() -> None:
     cfg = load_config()
     logger.info(
-        "Starting SnapQuiz v1.5.5 server on %s:%d | default_model=%s | models=%d | agy_max_turns=%d | codex_max_turns=%d | tool_policy=%s | bridge_group=%d (%s)",
+        "Starting SnapQuiz v1.5.6 server on %s:%d | default_model=%s | models=%d | agy_max_turns=%d | codex_max_turns=%d | tool_policy=%s | bridge_group=%d (%s)",
         cfg.bind_host,
         cfg.bind_port,
         cfg.default_model,
